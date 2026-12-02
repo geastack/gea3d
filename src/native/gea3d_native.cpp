@@ -376,6 +376,19 @@ struct Bands {
 	std::vector<int> opaque;
 	std::vector<int> next;
 	std::vector<int> bandOfRow;
+#if GEA3D_ASYNC_PRESENT && !defined(GEA3D_BAND_ROWS)
+	// On ESP32 the band buffer is heap_caps memory rasterizeInto allocated, ~46 KB
+	// of internal RAM on a 720-wide panel. A program loaded as a .geapp runs
+	// these destructors when it is unloaded, and the launcher it returns to
+	// needs that RAM back.
+	Bands() = default;
+	Bands(const Bands &) = delete;
+	Bands &operator=(const Bands &) = delete;
+	~Bands()
+	{
+		if (pixels) heap_caps_free(pixels);
+	}
+#endif
 };
 
 // A clipped polygon corner (view space + attributes).
@@ -1580,14 +1593,23 @@ void rasterizeInto(const raster::Frame &frame, Pixel *base, int stride, int x0, 
 	// ~65 ms of a Lantern frame, the same figure painter's order in fast
 	// memory cut to ~20 ms on the 7.0.
 	if (width > bands.width && !esp_ptr_internal(base + static_cast<std::ptrdiff_t>(y0) * stride + x0)) {
-		constexpr int kEspBandRows = 32;
+		// Shorter bands before no bands: a 480-wide panel needs one 30 KB
+		// block for 32 rows, and internal RAM another app left fragmented
+		// may not hold one. Neon Drift then rastered straight into PSRAM at
+		// 35 fps; 16-row bands keep it at full speed.
+		// MALLOC_CAP_DMA keeps the band out of LP RAM: the S31 and P4 heaps
+		// hand out their slow low-power RAM as MALLOC_CAP_INTERNAL too, and
+		// once main SRAM had no 15 KB block left, Neon Drift's 16-row band
+		// landed there and rastered at 5 fps instead of 50.
 		const int bandWidth = std::max(width, frame.width);
-		Pixel *pixels = static_cast<Pixel *>(heap_caps_aligned_alloc(16, static_cast<std::size_t>(bandWidth) * kEspBandRows * sizeof(Pixel), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-		if (pixels) {
+		for (int bandRows = 32; bandRows >= 8; bandRows /= 2) {
+			Pixel *pixels = static_cast<Pixel *>(heap_caps_aligned_alloc(16, static_cast<std::size_t>(bandWidth) * bandRows * sizeof(Pixel), MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT));
+			if (!pixels) continue;
 			if (bands.pixels) heap_caps_free(bands.pixels);
 			bands.pixels = pixels;
 			bands.width = bandWidth;
-			bands.rows = kEspBandRows;
+			bands.rows = bandRows;
+			break;
 		}
 	}
 #endif
