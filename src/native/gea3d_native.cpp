@@ -46,6 +46,24 @@
 #define GEA3D_ASYNC_PRESENT 0
 #endif
 
+#if GEA3D_ASYNC_PRESENT
+namespace {
+// A worker's stack in main SRAM, else PSRAM; never the slow low-power RAM the
+// S31 and P4 heaps also hand out as plain MALLOC_CAP_INTERNAL. Inside Home on
+// the S31 4.3C, with the radio up, main SRAM was full and the build task's
+// stack landed there: Neon Drift's frame build took 21 ms instead of ~1.
+BaseType_t createWorker(TaskFunction_t entry, const char *name, std::uint32_t stackBytes, UBaseType_t priority, TaskHandle_t *task, BaseType_t core)
+{
+	BaseType_t ok = xTaskCreatePinnedToCoreWithCaps(entry, name, stackBytes, nullptr, priority, task, core, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+	if (ok == pdPASS && *task) return ok;
+	*task = nullptr;
+	ok = xTaskCreatePinnedToCoreWithCaps(entry, name, stackBytes, nullptr, priority, task, core, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+	if (ok != pdPASS) *task = nullptr;
+	return ok;
+}
+}  // namespace
+#endif
+
 // Band copy-out by the STM32F7's DMA2D, overlapping the next band's raster.
 #if defined(STM32F746xx) && __has_include("stm32f7xx.h")
 #include "stm32f7xx.h"
@@ -1741,7 +1759,7 @@ bool ensureSplitTask()
 	if (!g_splitWork || !g_splitDone) return false;
 	const BaseType_t core = xPortGetCoreID() == 0 ? 1 : 0;
 	const UBaseType_t priority = uxTaskPriorityGet(nullptr) + 1;
-	if (xTaskCreatePinnedToCore(splitTaskMain, "gea3d_split", 6144, nullptr, priority, &g_splitTask, core) != pdPASS || !g_splitTask) {
+	if (createWorker(splitTaskMain, "gea3d_split", 6144, priority, &g_splitTask, core) != pdPASS || !g_splitTask) {
 		g_splitTask = nullptr;
 		return false;
 	}
@@ -2054,7 +2072,7 @@ bool ensurePresentTask()
 	if (!g_presentWork || !g_presentDone) return false;
 	// "Done" starts available: the first frame must not wait.
 	xSemaphoreGive(g_presentDone);
-	const BaseType_t ok = xTaskCreatePinnedToCore(presentTaskMain, "gea3d_present", 12288, nullptr, 20, &g_presentTask, 0);
+	const BaseType_t ok = createWorker(presentTaskMain, "gea3d_present", 12288, 20, &g_presentTask, 0);
 	return ok == pdPASS;
 }
 
@@ -2173,11 +2191,7 @@ bool ensureBuildTask()
 	const BaseType_t core = xPortGetCoreID() == 0 ? 1 : 0;
 	const UBaseType_t own = uxTaskPriorityGet(nullptr);
 	const UBaseType_t priority = own > 1 ? own - 1 : 1;
-	BaseType_t ok = xTaskCreatePinnedToCore(buildTaskMain, "gea3d_build", 8192, nullptr, priority, &g_buildTask, core);
-	if (ok != pdPASS || !g_buildTask) {
-		g_buildTask = nullptr;
-		ok = xTaskCreatePinnedToCoreWithCaps(buildTaskMain, "gea3d_build", 8192, nullptr, priority, &g_buildTask, core, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-	}
+	const BaseType_t ok = createWorker(buildTaskMain, "gea3d_build", 8192, priority, &g_buildTask, core);
 	if (ok != pdPASS || !g_buildTask) {
 		g_buildTask = nullptr;
 		return false;
