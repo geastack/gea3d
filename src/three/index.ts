@@ -4,6 +4,7 @@
 
 export { clamp, DEG2RAD, Color, Euler, Matrix4, Quaternion, Vector2, Vector3, Vector4 } from './math'
 export {
+  BackgroundImage,
   BufferAttribute,
   BufferGeometry,
   Drawable,
