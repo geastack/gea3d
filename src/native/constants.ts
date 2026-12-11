@@ -30,6 +30,9 @@ export const MATERIAL_ADDITIVE = 512
 export const BACKGROUND_NONE = 0
 export const BACKGROUND_FLAT = 1
 export const BACKGROUND_GRADIENT = 2
+// sceneEnvironment: `top` is the fallback colour, `bottom` a buffer of RGB565
+// pixel pairs (the left pixel in the low half) at the frame's size.
+export const BACKGROUND_IMAGE = 3
 
 export const FOG_NONE = 0
 export const FOG_LINEAR = 1

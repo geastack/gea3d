@@ -43,6 +43,7 @@ import {
   sceneEnvironment,
   BACKGROUND_FLAT,
   BACKGROUND_GRADIENT,
+  BACKGROUND_IMAGE,
   BACKGROUND_NONE,
   LIGHT_AMBIENT,
   LIGHT_DIRECTIONAL,
@@ -1139,12 +1140,78 @@ export class PointLight extends Light {
   }
 }
 
+// A fixed picture behind a scene, RGB565 at the renderer's size: its rows are
+// copied to each frame, so a static backdrop costs a copy instead of the
+// geometry that would draw it. `words` holds two pixels each, the left one
+// in the low half. An image of no pixels is none.
+export class BackgroundImage {
+  readonly width: number
+  readonly height: number
+  readonly words: Uint32Array
+  // Bumped by `needsUpdate = true`; the scene re-uploads when it moves.
+  version: number
+  nativeBuffer: number
+  private uploadedVersion: number
+
+  constructor(width: number = 0, height: number = 0) {
+    this.width = width
+    this.height = height
+    this.words = new Uint32Array(Math.ceil((width * height) / 2))
+    this.version = 0
+    this.nativeBuffer = -1
+    this.uploadedVersion = -1
+  }
+
+  get needsUpdate(): boolean {
+    return false
+  }
+
+  set needsUpdate(value: boolean) {
+    if (value) this.version++
+  }
+
+  setPixel(x: number, y: number, rgb565: number): void {
+    const index = y * this.width + x
+    const word = Math.floor(index / 2)
+    const current = this.words[word]
+    if (index % 2 === 0) this.words[word] = (current & 0xffff0000) | (rgb565 & 0xffff)
+    else this.words[word] = (current & 0xffff) | ((rgb565 & 0xffff) * 0x10000)
+  }
+
+  // Uploads the pixels when they changed; returns their native buffer (-1
+  // for an empty image).
+  upload(): number {
+    if (this.words.length === 0) return -1
+
+    if (this.nativeBuffer < 0) {
+      this.nativeBuffer = createBuffer()
+      this.uploadedVersion = -1
+    }
+    if (this.uploadedVersion !== this.version) {
+      bufferDataU32(this.nativeBuffer, this.words)
+      this.uploadedVersion = this.version
+    }
+    return this.nativeBuffer
+  }
+
+  releaseNative(): void {
+    if (this.nativeBuffer < 0) return
+
+    deleteBuffer(this.nativeBuffer)
+    this.nativeBuffer = -1
+    this.version++
+  }
+}
+
 export class Scene extends Object3D {
   // Hex colour (like `new Color(hex).getHex()`); -1 = don't clear.
   backgroundColor: number
   // With a hex colour here the background is a vertical gradient from
   // backgroundColor (top) to this (bottom); -1 = flat.
   backgroundBottom: number
+  // Drawn in place of the colours when it has pixels and matches the
+  // renderer's size (backgroundColor fills any other size).
+  backgroundImage: BackgroundImage
   // Distance fog toward fog.color; a Fog with far <= near is off.
   fog: Fog
   private readonly sentEnvironment: ValueCache
@@ -1153,6 +1220,7 @@ export class Scene extends Object3D {
     super()
     this.backgroundColor = 0x000000
     this.backgroundBottom = -1
+    this.backgroundImage = new BackgroundImage()
     this.fog = new Fog(0x000000, 0, 0)
     this.sentEnvironment = new ValueCache(9)
   }
@@ -1161,7 +1229,16 @@ export class Scene extends Object3D {
   // syncNative); `clear` = false keeps the pixels under the 3D view.
   syncEnvironment(clear: boolean): void {
     let background = BACKGROUND_NONE
-    if (clear && this.backgroundColor >= 0) background = this.backgroundBottom >= 0 ? BACKGROUND_GRADIENT : BACKGROUND_FLAT
+    let bottom = this.backgroundBottom
+    if (clear && this.backgroundColor >= 0) {
+      const image = this.backgroundImage.upload()
+      if (image >= 0) {
+        background = BACKGROUND_IMAGE
+        bottom = image
+      } else {
+        background = this.backgroundBottom >= 0 ? BACKGROUND_GRADIENT : BACKGROUND_FLAT
+      }
+    }
     const fog = this.fog
     const fogMode = fog.mode()
     const fogColor = fog.color.getHex()
@@ -1169,15 +1246,16 @@ export class Scene extends Object3D {
     sent.begin()
     sent.put(0, background)
     sent.put(1, this.backgroundColor)
-    sent.put(2, this.backgroundBottom)
+    sent.put(2, bottom)
     sent.put(3, fogMode)
     sent.put(4, fogColor)
     sent.put(5, fog.near)
     sent.put(6, fog.far)
     sent.put(7, fog.density)
+    sent.put(8, this.backgroundImage.version)
     if (!sent.dirty) return
 
-    sceneEnvironment(this.nativeNode.id, background, this.backgroundColor, this.backgroundBottom, fogMode, fogColor, fog.near, fog.far, fog.density)
+    sceneEnvironment(this.nativeNode.id, background, this.backgroundColor, bottom, fogMode, fogColor, fog.near, fog.far, fog.density)
   }
 
   releaseSelf(): void {

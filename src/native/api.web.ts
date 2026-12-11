@@ -13,6 +13,7 @@
 
 import {
   BACKGROUND_GRADIENT,
+  BACKGROUND_IMAGE,
   BACKGROUND_NONE,
   FOG_EXP2,
   FOG_LINEAR,
@@ -130,6 +131,30 @@ interface Lights {
 }
 
 const buffers: (WebBuffer | null)[] = []
+
+// A BACKGROUND_IMAGE buffer (RGB565 pixel pairs) as canvas pixels, converted
+// once per upload; null when it does not cover a width x height frame.
+const backgroundImages = new WeakMap<Uint32Array, ImageData>()
+function backgroundImageData(buffer: number, width: number, height: number): ImageData | null {
+  const words = buffers[buffer]?.u32
+  if (!words || words.length * 2 < width * height) return null
+  let image = backgroundImages.get(words)
+  if (image && image.width === width && image.height === height) return image
+  image = new ImageData(width, height)
+  const out = image.data
+  for (let i = 0; i < width * height; i++) {
+    const rgb = i % 2 === 0 ? words[i >> 1] & 0xffff : words[i >> 1] >>> 16
+    const r = (rgb >> 11) & 31
+    const g = (rgb >> 5) & 63
+    const b = rgb & 31
+    out[i * 4] = (r << 3) | (r >> 2)
+    out[i * 4 + 1] = (g << 2) | (g >> 4)
+    out[i * 4 + 2] = (b << 3) | (b >> 2)
+    out[i * 4 + 3] = 255
+  }
+  backgroundImages.set(words, image)
+  return image
+}
 const geometries: (WebGeometry | null)[] = []
 const materials: (WebMaterial | null)[] = []
 const nodes: (WebNode | null)[] = []
@@ -624,7 +649,10 @@ class FrameBuilder {
     if (!ctx) return
     ctx.clearRect(0, 0, this.width, this.height)
     const scene = this.scene
-    if (scene.background !== BACKGROUND_NONE) {
+    const image = scene.background === BACKGROUND_IMAGE ? backgroundImageData(scene.backgroundBottom, this.width, this.height) : null
+    if (image) {
+      ctx.putImageData(image, 0, 0)
+    } else if (scene.background !== BACKGROUND_NONE) {
       const top = cssColor(hexChannels(scene.backgroundTop))
       if (scene.background === BACKGROUND_GRADIENT) {
         const gradient = ctx.createLinearGradient(0, 0, 0, this.height)

@@ -349,14 +349,46 @@ struct Surface {
 
 // Per-vertex results of the current draw, one record per vertex so a
 // triangle's corners sit in few cache lines.
+// What triangle emission reads comes first, in 28 of the 48 bytes: the
+// scratch is in PSRAM on the ESP32-P4, and emission visits vertices in
+// index order, so fewer of its reads straddle two cache lines.
 struct Vertex {
 	float view[3];    // view space
-	float color[3];   // final colour 0..255, or the unlit base where faces are shaded
-	float fog;        // fog factor where faces are shaded (1 = no fog)
 	std::int32_t screen[2];  // 28.4
 	float depth;      // near / w
 	std::uint8_t rgb[3];  // `color` as bytes, when shaded per vertex
 	std::uint8_t front;   // in front of the near plane (screen and depth are set)
+	float color[3];   // final colour 0..255, or the unlit base where faces are shaded
+	float fog;        // fog factor where faces are shaded (1 = no fog)
+};
+
+// What emitting a triangle shaded per vertex reads, in 20 bytes: a draw
+// too big for the fast pool keeps these instead of 48-byte Vertex records.
+// The scratch is in PSRAM on the ESP32-P4; a 4,700-vertex model's records
+// were 225 KB, past the 256 KB L2 beside the frame, and emission's reads of
+// them (in index order, so scattered) missed; packed they are 94 KB.
+struct PackedVertex {
+	std::int32_t screen[2];  // 28.4
+	float z;                 // view space
+	float depth;             // near / w
+	std::uint8_t rgb[3];
+	std::uint8_t front;
+};
+
+// A draw's per-vertex inputs: what transforming one vertex again needs (a
+// triangle across the near plane, whose packed corners lack view positions
+// and float colours).
+struct VertexJob {
+	float m[16];
+	float normalMatrix[16];
+	const float *positions = nullptr;
+	const float *colors = nullptr;
+	const float *normals = nullptr;
+	const Surface *surface = nullptr;
+	float tinted[3] = {1.0f, 1.0f, 1.0f};
+	bool fogged = false;
+	bool smoothLit = false;
+	bool perVertex = true;
 };
 
 // `fixed` (optional) is a pool in faster memory used when a draw fits.
@@ -365,6 +397,10 @@ struct VertexScratch {
 	Vertex *fixed = nullptr;
 	std::size_t fixedCount = 0;
 	Vertex *current = nullptr;
+	// The current draw's packed records, when it has them (else null).
+	std::vector<PackedVertex> packedItems;
+	PackedVertex *packed = nullptr;
+	VertexJob job;
 
 	Vertex *prepare(std::size_t count)
 	{
@@ -421,6 +457,7 @@ struct Renderer {
 	raster::Scratch scratch;
 	int capacity = kDefaultCapacity;
 	bool depthBuffer = false;
+	std::vector<std::uint8_t> bandTouched;
 	int surface = -1;
 	View view;
 	Lights lights;
@@ -454,8 +491,21 @@ std::atomic<int> g_stripRowsHint{0};
 int g_bandHashRows[2] = {kBandHashRows, kBandHashRows};
 int g_shownBandHashRows = kBandHashRows;
 std::vector<std::uint64_t> g_bandHash[2];
+// Content hashing pays only where bands repeat. When a frame changed every
+// band it drew in (a turning model), the next frames skip the per-primitive
+// hashes (~2.5 ms of a 3,400-triangle build on the ESP32-P4) and mark every
+// drawn band changed; every kHashProbeFrames-th frame hashes again to see
+// whether bands have started to repeat.
+constexpr int kHashProbeFrames = 64;
+bool g_hashPrims = true;
+int g_hashSkipLeft = 0;
+std::uint64_t g_hashNonce = 0;
 std::vector<std::uint64_t> g_shownBandHash;
 bool g_shownBandHashValid = false;
+// The shown frame's primitive columns and background (Frame::xMin, xMax,
+// bandSeed): a changed band repaints only the columns either frame reaches.
+int g_shownX0 = 0, g_shownX1 = -1;
+std::uint64_t g_shownBandSeed = 0;
 
 // Fast memory for the raster. On the STM32F7 the heap and framebuffers are
 // SDRAM (framebuffers write-through), so two band buffers fill the zero-wait
@@ -714,6 +764,39 @@ GEA3D_INLINE void project(const View &v, float x, float y, float z, std::int32_t
 
 // ---------------------------------------------------------------- emission
 
+// 32-bit mixing: a 64-bit multiply is three on RV32. For a given state each
+// round is a bijection of the word, so two primitives that differ in one
+// word always hash apart; the band hashes mix these with 64-bit mixHash.
+GEA3D_INLINE std::uint32_t mixHash32(std::uint32_t h, std::uint32_t v)
+{
+	h = (h ^ v) * 0x9E3779B1u;
+	return h ^ (h >> 16);
+}
+
+// `depth`: the corner depths where the frame is depth-tested, else null.
+std::uint32_t primHash32(const raster::Prim &p, float key, const float *depth)
+{
+	std::uint32_t h = 0x9747B28Cu;
+	for (int k = 0; k < 3; k++) {
+		h = mixHash32(h, static_cast<std::uint32_t>(p.x[k]));
+		h = mixHash32(h, static_cast<std::uint32_t>(p.y[k]));
+	}
+	h = mixHash32(h, static_cast<std::uint32_t>(p.r[0]) | static_cast<std::uint32_t>(p.r[1]) << 8 | static_cast<std::uint32_t>(p.r[2]) << 16 | static_cast<std::uint32_t>(p.g[0]) << 24);
+	h = mixHash32(h, static_cast<std::uint32_t>(p.g[1]) | static_cast<std::uint32_t>(p.g[2]) << 8 | static_cast<std::uint32_t>(p.b[0]) << 16 | static_cast<std::uint32_t>(p.b[1]) << 24);
+	h = mixHash32(h, static_cast<std::uint32_t>(p.b[2]) | static_cast<std::uint32_t>(p.type) << 8 | static_cast<std::uint32_t>(p.flags) << 16 | static_cast<std::uint32_t>(p.alpha) << 24);
+	h = mixHash32(h, static_cast<std::uint32_t>(p.width) | static_cast<std::uint32_t>(p.color) << 8);
+	if (depth) {
+		std::uint32_t d[3];
+		std::memcpy(d, depth, sizeof(d));
+		for (int k = 0; k < 3; k++) h = mixHash32(h, d[k]);
+	}
+	std::uint32_t keyBits;
+	std::memcpy(&keyBits, &key, sizeof(keyBits));
+	h = mixHash32(h, keyBits);
+	return h;
+}
+
+
 // Room for more primitives: the fixed pool first, then the heap (doubling;
 // whatever the pool already holds moves along).
 void growPrims(raster::Frame &frame)
@@ -731,9 +814,11 @@ void growPrims(raster::Frame &frame)
 	}
 	frame.primCapacity = capacity;
 	frame.sortKeys.resize(static_cast<std::size_t>(capacity));
+	frame.depths.resize(static_cast<std::size_t>(capacity));
 	frame.blended.resize(static_cast<std::size_t>(capacity));
 	frame.layers.resize(static_cast<std::size_t>(capacity));
 	frame.emittedRows.resize(static_cast<std::size_t>(capacity));
+	frame.primHashes.resize(static_cast<std::size_t>(capacity));
 }
 
 GEA3D_INLINE Prim *nextPrim()
@@ -747,7 +832,8 @@ GEA3D_INLINE Prim *nextPrim()
 	return &frame.prims[frame.count++];
 }
 
-GEA3D_INLINE void finishPrim(Prim &prim, const Surface &surface, int corners)
+// `key`: the painter's key; `depth`: three corner depths.
+GEA3D_INLINE void finishPrim(Prim &prim, const Surface &surface, int corners, float key, const float *depth)
 {
 	prim.alpha = surface.alpha;
 	prim.flags = surface.blend ? raster::kBlend : 0;
@@ -760,23 +846,34 @@ GEA3D_INLINE void finishPrim(Prim &prim, const Surface &surface, int corners)
 	if (!uniform) prim.flags |= raster::kSmooth;
 
 	int lo = static_cast<int>(prim.y[0]), hi = lo;
+	int left = static_cast<int>(prim.x[0]), right = left;
 	for (int i = 1; i < corners; i++) {
 		lo = minInt(lo, static_cast<int>(prim.y[i]));
 		hi = maxInt(hi, static_cast<int>(prim.y[i]));
+		left = minInt(left, static_cast<int>(prim.x[i]));
+		right = maxInt(right, static_cast<int>(prim.x[i]));
 	}
 	// A wide line reaches past its ends' rows.
 	const int margin = 1 + (prim.type == raster::kLine ? prim.width >> 1 : 0);
-	prim.rowY0 = static_cast<std::int16_t>((lo >> 4) - margin);
-	prim.rowY1 = static_cast<std::int16_t>((hi >> 4) + margin);
+	const int rowY0 = (lo >> 4) - margin;
+	const int rowY1 = (hi >> 4) + margin;
 
 	raster::Frame &frame = g_renderer.frame();
 	const std::size_t index = static_cast<std::size_t>(&prim - frame.prims);
-	frame.sortKeys[index] = prim.key;
+	frame.sortKeys[index] = key;
+	raster::PrimDepth &depths = frame.depths[index];
+	for (int k = 0; k < 3; k++) depths.d[k] = depth[k];
 	frame.blended[index] = surface.blend ? 1 : 0;
 	frame.layers[index] = surface.layer;
+	frame.xMin = minInt(frame.xMin, (left >> 4) - margin);
+	frame.xMax = maxInt(frame.xMax, (right >> 4) + margin);
 	frame.minLayer = minInt(frame.minLayer, surface.layer);
 	frame.maxLayer = maxInt(frame.maxLayer, surface.layer);
-	frame.emittedRows[index] = static_cast<std::uint16_t>(prim.rowY0) | (static_cast<std::uint32_t>(static_cast<std::uint16_t>(prim.rowY1)) << 16);
+	frame.emittedRows[index] = static_cast<std::uint16_t>(rowY0) | (static_cast<std::uint32_t>(static_cast<std::uint16_t>(rowY1)) << 16);
+	// Set up here, while the record is in cache: a separate pass over a frame
+	// of records in PSRAM re-read and re-wrote ~300 KB (~1.5 ms on the P4).
+	raster::prepareTriangle(prim, depths);
+	if (g_hashPrims) frame.primHashes[index] = primHash32(prim, key, frame.depthBuffer ? depths.d : nullptr);
 }
 
 // Whether a primitive with these screen corners (28.4) may cover a pixel of
@@ -809,13 +906,11 @@ void emitTriangle(const Surface &surface, const Corner *c, const std::int32_t *s
 	for (int i = 0; i < 3; i++) {
 		prim->x[i] = sx[i];
 		prim->y[i] = sy[i];
-		prim->depth[i] = depth[i];
 		prim->r[i] = toByte(c[i].r);
 		prim->g[i] = toByte(c[i].g);
 		prim->b[i] = toByte(c[i].b);
 	}
-	prim->key = key;
-	finishPrim(*prim, surface, 3);
+	finishPrim(*prim, surface, 3, key, depth);
 }
 
 void emitLine(const Surface &surface, const Corner &a, const Corner &b)
@@ -856,19 +951,17 @@ void emitLine(const Surface &surface, const Corner &a, const Corner &b)
 	for (int i = 0; i < 2; i++) {
 		prim->x[i] = sx[i];
 		prim->y[i] = sy[i];
-		prim->depth[i] = depth[i];
 	}
 	prim->x[2] = prim->x[1];
 	prim->y[2] = prim->y[1];
-	prim->depth[2] = prim->depth[1];
 	prim->r[0] = toByte(p.r);
 	prim->g[0] = toByte(p.g);
 	prim->b[0] = toByte(p.b);
 	prim->r[1] = prim->r[2] = toByte(q.r);
 	prim->g[1] = prim->g[2] = toByte(q.g);
 	prim->b[1] = prim->b[2] = toByte(q.b);
-	prim->key = std::max(-p.z, -q.z);
-	finishPrim(*prim, surface, 2);
+	const float depths[3] = {depth[0], depth[1], depth[1]};
+	finishPrim(*prim, surface, 2, std::max(-p.z, -q.z), depths);
 }
 
 // Clips a triangle against the near plane (view space) and fans it out.
@@ -924,69 +1017,130 @@ GEA3D_INLINE bool shadesPerFace(const Surface &surface, bool smoothLit)
 
 // Transforms, lights and projects every vertex of a draw once. Unless faces
 // are shaded, each vertex also gets its final (lit, fogged) colour.
-void transformVertices(const float *mv, const float *positions, std::size_t count, const float *colors, const float *normals, const Surface &surface, const float *tint, bool smoothLit, bool perVertex)
+GEA3D_INLINE void transformVertex(const VertexJob &job, const View &view, std::size_t i, Vertex &vertex)
 {
-	Vertex *vertices = g_renderer.vertices.prepare(count);
-	// Local copies: the compiler keeps them in registers, as vertex stores
-	// cannot alias them.
-	const View view = g_renderer.view;
-	float m[16];
-	std::memcpy(m, mv, sizeof(m));
 	const float nearZ = -view.near;
-	const bool fogged = surface.fog && g_renderer.environment.fog != 0;
-	const float tinted[3] = {surface.color[0] * tint[0], surface.color[1] * tint[1], surface.color[2] * tint[2]};
+	float *p = vertex.view;
+	math::transformPoint(job.m, job.positions[i * 3], job.positions[i * 3 + 1], job.positions[i * 3 + 2], p);
+	vertex.front = p[2] <= nearZ;
+	if (vertex.front) project(view, p[0], p[1], p[2], &vertex.screen[0], &vertex.screen[1], &vertex.depth);
 
-	float normalMatrix[16];
+	float base[3] = {job.tinted[0], job.tinted[1], job.tinted[2]};
+	if (job.colors) {
+		base[0] *= job.colors[i * 3];
+		base[1] *= job.colors[i * 3 + 1];
+		base[2] *= job.colors[i * 3 + 2];
+	}
+	const float fog = job.fogged ? fogFactor(-p[2]) : 1.0f;
+	if (!job.perVertex) {
+		for (int k = 0; k < 3; k++) vertex.color[k] = base[k];
+		vertex.fog = fog;
+		return;
+	}
+
+	float light[3] = {1.0f, 1.0f, 1.0f};
+	if (job.smoothLit) {
+		float n[3];
+		math::transformDirection(job.normalMatrix, job.normals[i * 3], job.normals[i * 3 + 1], job.normals[i * 3 + 2], n);
+		math::normalize3(n);
+		if (job.surface->shade == 2) normalColor(n, base);
+		else lightNormal(n, p, light);
+	}
+	shadeCorner(base, light, fog, vertex.color);
+	for (int k = 0; k < 3; k++) vertex.rgb[k] = toByte(vertex.color[k]);
+	vertex.fog = 1.0f;
+}
+
+// `packed`: keep PackedVertex records (triangles shaded per vertex only).
+void transformVertices(const float *mv, const float *positions, std::size_t count, const float *colors, const float *normals, const Surface &surface, const float *tint, bool smoothLit, bool perVertex, bool packed)
+{
+	VertexScratch &scratch = g_renderer.vertices;
+	VertexJob &job = scratch.job;
+	std::memcpy(job.m, mv, sizeof(job.m));
+	job.positions = positions;
+	job.colors = colors;
+	job.normals = normals;
+	job.surface = &surface;
+	for (int k = 0; k < 3; k++) job.tinted[k] = surface.color[k] * tint[k];
+	job.fogged = surface.fog && g_renderer.environment.fog != 0;
+	job.smoothLit = smoothLit;
+	job.perVertex = perVertex;
 	if (normals) {
 		float inverse[16];
 		math::invertAffine(inverse, mv);
 		// Transpose of the inverse's 3x3.
-		normalMatrix[0] = inverse[0];
-		normalMatrix[4] = inverse[1];
-		normalMatrix[8] = inverse[2];
-		normalMatrix[1] = inverse[4];
-		normalMatrix[5] = inverse[5];
-		normalMatrix[9] = inverse[6];
-		normalMatrix[2] = inverse[8];
-		normalMatrix[6] = inverse[9];
-		normalMatrix[10] = inverse[10];
+		job.normalMatrix[0] = inverse[0];
+		job.normalMatrix[4] = inverse[1];
+		job.normalMatrix[8] = inverse[2];
+		job.normalMatrix[1] = inverse[4];
+		job.normalMatrix[5] = inverse[5];
+		job.normalMatrix[9] = inverse[6];
+		job.normalMatrix[2] = inverse[8];
+		job.normalMatrix[6] = inverse[9];
+		job.normalMatrix[10] = inverse[10];
+	}
+	// Local copies: the compiler keeps them in registers, as vertex stores
+	// cannot alias them.
+	const VertexJob local = job;
+	const View view = g_renderer.view;
+
+	if (packed) {
+		if (scratch.packedItems.size() < count) scratch.packedItems.resize(count);
+		PackedVertex *out = scratch.packedItems.data();
+		scratch.packed = out;
+		scratch.current = nullptr;
+		if (!local.smoothLit && !local.fogged && local.perVertex) {
+			// Unlit colours without fog, the common case, in scalars: through
+			// transformVertex the corner lived on the stack and its three-
+			// channel loops ran unrolled by nothing (~170 instructions and
+			// ~350 cycles a vertex on the ESP32-P4).
+			const float *m = local.m;
+			const float nearZ = -view.near;
+			const float t0 = local.tinted[0], t1 = local.tinted[1], t2 = local.tinted[2];
+			const float *c = local.colors;
+			for (std::size_t i = 0; i < count; i++) {
+				const float x = positions[i * 3], y = positions[i * 3 + 1], z = positions[i * 3 + 2];
+				const float vx = m[0] * x + m[4] * y + m[8] * z + m[12];
+				const float vy = m[1] * x + m[5] * y + m[9] * z + m[13];
+				const float vz = m[2] * x + m[6] * y + m[10] * z + m[14];
+				PackedVertex &o = out[i];
+				o.z = vz;
+				const bool front = vz <= nearZ;
+				o.front = front;
+				if (front) {
+					project(view, vx, vy, vz, &o.screen[0], &o.screen[1], &o.depth);
+				} else {
+					o.screen[0] = o.screen[1] = 0;
+					o.depth = 0.0f;
+				}
+				const float r = c ? t0 * c[i * 3] : t0;
+				const float g = c ? t1 * c[i * 3 + 1] : t1;
+				const float b = c ? t2 * c[i * 3 + 2] : t2;
+				o.rgb[0] = toByte(r);
+				o.rgb[1] = toByte(g);
+				o.rgb[2] = toByte(b);
+			}
+			return;
+		}
+		for (std::size_t i = 0; i < count; i++) {
+			Vertex vertex;
+			transformVertex(local, view, i, vertex);
+			PackedVertex &o = out[i];
+			o.screen[0] = vertex.screen[0];
+			o.screen[1] = vertex.screen[1];
+			o.z = vertex.view[2];
+			o.depth = vertex.depth;
+			o.rgb[0] = vertex.rgb[0];
+			o.rgb[1] = vertex.rgb[1];
+			o.rgb[2] = vertex.rgb[2];
+			o.front = vertex.front;
+		}
+		return;
 	}
 
-	for (std::size_t i = 0; i < count; i++) {
-		// The attribute buffers live in slow memory: fetch a few vertices ahead.
-		__builtin_prefetch(positions + (i + 8) * 3);
-		if (colors) __builtin_prefetch(colors + (i + 8) * 3);
-		Vertex &vertex = vertices[i];
-		float *p = vertex.view;
-		math::transformPoint(m, positions[i * 3], positions[i * 3 + 1], positions[i * 3 + 2], p);
-		vertex.front = p[2] <= nearZ;
-		if (vertex.front) project(view, p[0], p[1], p[2], &vertex.screen[0], &vertex.screen[1], &vertex.depth);
-
-		float base[3] = {tinted[0], tinted[1], tinted[2]};
-		if (colors) {
-			base[0] *= colors[i * 3];
-			base[1] *= colors[i * 3 + 1];
-			base[2] *= colors[i * 3 + 2];
-		}
-		const float fog = fogged ? fogFactor(-p[2]) : 1.0f;
-		if (!perVertex) {
-			for (int k = 0; k < 3; k++) vertex.color[k] = base[k];
-			vertex.fog = fog;
-			continue;
-		}
-
-		float light[3] = {1.0f, 1.0f, 1.0f};
-		if (smoothLit) {
-			float n[3];
-			math::transformDirection(normalMatrix, normals[i * 3], normals[i * 3 + 1], normals[i * 3 + 2], n);
-			math::normalize3(n);
-			if (surface.shade == 2) normalColor(n, base);
-			else lightNormal(n, p, light);
-		}
-		shadeCorner(base, light, fog, vertex.color);
-		for (int k = 0; k < 3; k++) vertex.rgb[k] = toByte(vertex.color[k]);
-		vertex.fog = 1.0f;
-	}
+	scratch.packed = nullptr;
+	Vertex *vertices = scratch.prepare(count);
+	for (std::size_t i = 0; i < count; i++) transformVertex(local, view, i, vertices[i]);
 }
 
 // A triangle whose corners are all in front of the near plane and shaded
@@ -997,18 +1151,22 @@ void emitVertexTriangle(const Surface &surface, const Vertex &a, const Vertex &b
 	if (!prim) return;
 
 	prim->type = raster::kTriangle;
+	// Corners written top to bottom, the compare-and-swaps prepareTriangle
+	// makes: it then finds them in order and does not permute the record.
 	const Vertex *corners[3] = {&a, &b, &c};
+	if (corners[0]->screen[1] > corners[1]->screen[1]) std::swap(corners[0], corners[1]);
+	if (corners[0]->screen[1] > corners[2]->screen[1]) std::swap(corners[0], corners[2]);
+	if (corners[1]->screen[1] > corners[2]->screen[1]) std::swap(corners[1], corners[2]);
 	for (int i = 0; i < 3; i++) {
 		const Vertex &v = *corners[i];
 		prim->x[i] = v.screen[0];
 		prim->y[i] = v.screen[1];
-		prim->depth[i] = v.depth;
 		prim->r[i] = v.rgb[0];
 		prim->g[i] = v.rgb[1];
 		prim->b[i] = v.rgb[2];
 	}
-	prim->key = maxFloat(-a.view[2], maxFloat(-b.view[2], -c.view[2]));
-	finishPrim(*prim, surface, 3);
+	const float depth[3] = {corners[0]->depth, corners[1]->depth, corners[2]->depth};
+	finishPrim(*prim, surface, 3, maxFloat(-a.view[2], maxFloat(-b.view[2], -c.view[2])), depth);
 }
 
 GEA3D_INLINE Corner cornerOf(const Vertex &vertex, const float *rgb)
@@ -1017,8 +1175,213 @@ GEA3D_INLINE Corner cornerOf(const Vertex &vertex, const float *rgb)
 	return Corner{p[0], p[1], p[2], rgb[0], rgb[1], rgb[2]};
 }
 
+// Writes a draw's packed triangles into the frame: what nextPrim,
+// emitVertexTriangle, finishPrim and prepareTriangle do, with the frame's
+// arrays in locals and each record built once. Through those (prepare a
+// call, its corners re-sorted, and every pointer reloaded after each byte
+// store, which may alias anything) a triangle took ~550 instructions.
+struct PackedEmitter {
+	raster::Frame &frame;
+	Stats &stats;
+	Prim *prims = nullptr;
+	float *keys = nullptr;
+	raster::PrimDepth *depths = nullptr;
+	std::uint8_t *blended = nullptr;
+	std::int32_t *layers = nullptr;
+	std::uint32_t *rows = nullptr;
+	std::uint32_t *hashes = nullptr;
+	int count = 0;
+	int room = 0;  // records before the arrays must grow
+	int xMin = INT_MAX, xMax = INT_MIN;
+	std::uint8_t alpha, flags, blend;
+	std::int32_t layer;
+	bool depth, hash;
+
+	PackedEmitter(raster::Frame &f, Stats &st, const Surface &surface)
+	    : frame(f), stats(st), alpha(surface.alpha), flags(static_cast<std::uint8_t>((surface.blend ? raster::kBlend : 0) | (surface.additive ? raster::kAdd : 0))),
+	      blend(surface.blend ? 1 : 0), layer(surface.layer), depth(f.depthBuffer), hash(g_hashPrims)
+	{
+		count = frame.count;
+		bind();
+	}
+
+	void bind()
+	{
+		prims = frame.prims;
+		keys = frame.sortKeys.data();
+		depths = frame.depths.data();
+		blended = frame.blended.data();
+		layers = frame.layers.data();
+		rows = frame.emittedRows.data();
+		hashes = frame.primHashes.data();
+		room = minInt(frame.primCapacity, g_renderer.capacity);
+	}
+
+	void finish()
+	{
+		if (count > frame.count) {
+			frame.minLayer = minInt(frame.minLayer, layer);
+			frame.maxLayer = maxInt(frame.maxLayer, layer);
+		}
+		frame.count = count;
+		frame.xMin = minInt(frame.xMin, xMin);
+		frame.xMax = maxInt(frame.xMax, xMax);
+	}
+
+	GEA3D_INLINE void emit(const PackedVertex &a, const PackedVertex &b, const PackedVertex &c)
+	{
+		if (count >= room) {
+			if (count >= g_renderer.capacity) {
+				stats.dropped++;
+				return;
+			}
+			frame.count = count;
+			growPrims(frame);
+			bind();
+		}
+		// Corners top to bottom: the compare-and-swaps prepareTriangle makes.
+		const PackedVertex *v0 = &a, *v1 = &b, *v2 = &c;
+		if (v0->screen[1] > v1->screen[1]) std::swap(v0, v1);
+		if (v0->screen[1] > v2->screen[1]) std::swap(v0, v2);
+		if (v1->screen[1] > v2->screen[1]) std::swap(v1, v2);
+		const std::int32_t x0 = v0->screen[0], y0 = v0->screen[1];
+		const std::int32_t x1 = v1->screen[0], y1 = v1->screen[1];
+		const std::int32_t x2 = v2->screen[0], y2 = v2->screen[1];
+		const int r0 = v0->rgb[0], g0 = v0->rgb[1], b0 = v0->rgb[2];
+		const int r1 = v1->rgb[0], g1 = v1->rgb[1], b1 = v1->rgb[2];
+		const int r2 = v2->rgb[0], g2 = v2->rgb[1], b2 = v2->rgb[2];
+		const Pixel color = raster::detail::packColor(r0, g0, b0);
+		const bool smooth = raster::detail::packColor(r1, g1, b1) != color || raster::detail::packColor(r2, g2, b2) != color;
+		const float key = maxFloat(-a.z, maxFloat(-b.z, -c.z));
+
+		std::int32_t edgeX[3] = {0, 0, 0}, edgeStep[3] = {0, 0, 0};
+		std::uint8_t primFlags = static_cast<std::uint8_t>(flags | (smooth ? raster::kSmooth : 0));
+		if (y2 != y0) {
+			raster::detail::Edge::setup(x0, y0, x2, y2, edgeX[0], edgeStep[0]);
+			if (y1 != y0) raster::detail::Edge::setup(x0, y0, x1, y1, edgeX[1], edgeStep[1]);
+			if (y2 != y1) raster::detail::Edge::setup(x1, y1, x2, y2, edgeX[2], edgeStep[2]);
+			primFlags |= raster::kPrepared;
+		}
+
+		Prim &p = prims[count];
+		p.x[0] = x0;
+		p.x[1] = x1;
+		p.x[2] = x2;
+		p.y[0] = y0;
+		p.y[1] = y1;
+		p.y[2] = y2;
+		p.r[0] = static_cast<std::uint8_t>(r0);
+		p.r[1] = static_cast<std::uint8_t>(r1);
+		p.r[2] = static_cast<std::uint8_t>(r2);
+		p.g[0] = static_cast<std::uint8_t>(g0);
+		p.g[1] = static_cast<std::uint8_t>(g1);
+		p.g[2] = static_cast<std::uint8_t>(g2);
+		p.b[0] = static_cast<std::uint8_t>(b0);
+		p.b[1] = static_cast<std::uint8_t>(b1);
+		p.b[2] = static_cast<std::uint8_t>(b2);
+		p.type = raster::kTriangle;
+		p.flags = primFlags;
+		p.alpha = alpha;
+		p.width = 0;
+		p.color = color;
+		for (int k = 0; k < 3; k++) {
+			p.edgeX[k] = edgeX[k];
+			p.edgeStep[k] = edgeStep[k];
+		}
+
+		const int left = minInt(x0, minInt(x1, x2)), right = maxInt(x0, maxInt(x1, x2));
+		xMin = minInt(xMin, (left >> 4) - 1);
+		xMax = maxInt(xMax, (right >> 4) + 1);
+		const int rowY0 = (y0 >> 4) - 1, rowY1 = (y2 >> 4) + 1;
+		const std::size_t index = static_cast<std::size_t>(count);
+		keys[index] = key;
+		blended[index] = blend;
+		layers[index] = layer;
+		rows[index] = static_cast<std::uint16_t>(rowY0) | (static_cast<std::uint32_t>(static_cast<std::uint16_t>(rowY1)) << 16);
+		if (depth) {
+			depths[index].d[0] = v0->depth;
+			depths[index].d[1] = v1->depth;
+			depths[index].d[2] = v2->depth;
+		}
+		if (hash) hashes[index] = primHash32(p, key, depth ? depths[index].d : nullptr);
+		count++;
+	}
+};
+
+// emitTriangles for a draw kept as PackedVertex records (shaded per vertex,
+// not wireframe).
+void emitPackedTriangles(const Surface &surface, std::size_t vertexCount, const std::uint32_t *indices, std::size_t indexCount)
+{
+	const PackedVertex *v = g_renderer.vertices.packed;
+	Stats &stats = g_renderer.stats;
+	const bool orthographic = g_renderer.view.orthographic;
+	const std::size_t triangles = (indices ? indexCount : vertexCount) / 3;
+	stats.submitted += static_cast<int>(triangles);
+	PackedEmitter emitter(g_renderer.frame(), stats, surface);
+
+	for (std::size_t t = 0; t < triangles; t++) {
+		std::uint32_t id[3];
+		for (int k = 0; k < 3; k++) id[k] = indices ? indices[t * 3 + k] : static_cast<std::uint32_t>(t * 3 + k);
+		if (id[0] >= vertexCount || id[1] >= vertexCount || id[2] >= vertexCount) continue;
+
+		const PackedVertex &v0 = v[id[0]], &v1 = v[id[1]], &v2 = v[id[2]];
+		if ((v0.front | v1.front | v2.front) == 0) {
+			stats.nearRejected++;
+			continue;
+		}
+
+		if ((v0.front & v1.front & v2.front) != 0) {
+			const std::int32_t sx[3] = {v0.screen[0], v1.screen[0], v2.screen[0]};
+			const std::int32_t sy[3] = {v0.screen[1], v1.screen[1], v2.screen[1]};
+			if (!onScreen(sx, sy, 3, 0)) {
+				stats.culled++;
+				continue;
+			}
+			// Facing from the projected winding: a front face (counter-
+			// clockwise to the viewer) winds negative in y-down screen space,
+			// and a zero area draws nothing either way.
+			const std::int64_t winding = static_cast<std::int64_t>(sx[1] - sx[0]) * (sy[2] - sy[0]) - static_cast<std::int64_t>(sy[1] - sy[0]) * (sx[2] - sx[0]);
+			const bool back = winding >= 0;
+			if ((surface.side == 0 && back) || (surface.side == 1 && !back) || winding == 0) {
+				stats.culled++;
+				continue;
+			}
+			emitter.emit(v0, v1, v2);
+			continue;
+		}
+
+		// Across the near plane: the corners in full again (through the
+		// general path, which reads the frame's count).
+		emitter.finish();
+		Vertex full[3];
+		for (int k = 0; k < 3; k++) transformVertex(g_renderer.vertices.job, g_renderer.view, id[k], full[k]);
+		const float *p0 = full[0].view, *p1 = full[1].view, *p2 = full[2].view;
+		if (surface.side != 2) {
+			const float e1[3] = {p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]};
+			const float e2[3] = {p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]};
+			const float n[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]};
+			const float facing = orthographic ? -n[2] : n[0] * p0[0] + n[1] * p0[1] + n[2] * p0[2];
+			const bool back = facing >= 0.0f;
+			if ((surface.side == 0 && back) || (surface.side == 1 && !back)) {
+				stats.culled++;
+				continue;
+			}
+		}
+		const Corner c[3] = {cornerOf(full[0], full[0].color), cornerOf(full[1], full[1].color), cornerOf(full[2], full[2].color)};
+		emitClipped(surface, c);
+		emitter.count = g_renderer.frame().count;
+		emitter.bind();
+	}
+	emitter.finish();
+}
+
 void emitTriangles(const Surface &surface, std::size_t vertexCount, const std::uint32_t *indices, std::size_t indexCount, bool smoothLit)
 {
+	if (g_renderer.vertices.packed) {
+		emitPackedTriangles(surface, vertexCount, indices, indexCount);
+		return;
+	}
+
 	const Vertex *v = g_renderer.vertices.current;
 	Stats &stats = g_renderer.stats;
 	const bool orthographic = g_renderer.view.orthographic;
@@ -1048,6 +1411,19 @@ void emitTriangles(const Surface &surface, std::size_t vertexCount, const std::u
 			const std::int32_t sy[3] = {v0.screen[1], v1.screen[1], v2.screen[1]};
 			if (!onScreen(sx, sy, 3, 0)) {
 				stats.culled++;
+				continue;
+			}
+			if (!perFace) {
+				// Facing from the projected winding: a front face (counter-
+				// clockwise to the viewer) winds negative in y-down screen
+				// space, and a zero area draws nothing either way.
+				const std::int64_t winding = static_cast<std::int64_t>(sx[1] - sx[0]) * (sy[2] - sy[0]) - static_cast<std::int64_t>(sy[1] - sy[0]) * (sx[2] - sx[0]);
+				const bool back = winding >= 0;
+				if ((surface.side == 0 && back) || (surface.side == 1 && !back) || winding == 0) {
+					stats.culled++;
+					continue;
+				}
+				emitVertexTriangle(surface, v0, v1, v2);
 				continue;
 			}
 		}
@@ -1220,7 +1596,9 @@ void drawGeometry(int kind, const Geometry &geometry, const Surface &surface, co
 	const bool smoothLit = triangles && normals && !surface.flat && surface.shade != 0 && !surface.wireframe;
 
 	const bool perVertex = !triangles || !shadesPerFace(surface, smoothLit);
-	transformVertices(mv, positions->f32.data(), vertexCount, colors, normals, surface, tint, smoothLit, perVertex);
+	// Big triangle draws shaded per vertex keep packed records (PackedVertex).
+	const bool packed = triangles && perVertex && !surface.wireframe && vertexCount > g_renderer.vertices.fixedCount;
+	transformVertices(mv, positions->f32.data(), vertexCount, colors, normals, surface, tint, smoothLit, perVertex, packed);
 	if (kind == kNodeMesh) emitTriangles(surface, vertexCount, indices, indexCount, smoothLit);
 	else if (kind == kNodeLineSegments) emitLines(surface, vertexCount, indices, indexCount, false);
 	else if (kind == kNodeLine) emitLines(surface, vertexCount, indices, indexCount, true);
@@ -1314,6 +1692,8 @@ void beginFrameState(int width, int height)
 	frame.blendCount = 0;
 	frame.minLayer = INT_MAX;
 	frame.maxLayer = INT_MIN;
+	frame.xMin = INT_MAX;
+	frame.xMax = INT_MIN;
 	frame.width = width;
 	frame.height = height;
 	frame.depthBuffer = r.depthBuffer;
@@ -1445,7 +1825,6 @@ void sortFrame()
 	Renderer &r = g_renderer;
 	raster::Frame &frame = r.frame();
 	const int n = frame.count;
-	for (int i = 0; i < n; i++) raster::prepareTriangle(frame.prims[i]);
 	frame.order.resize(static_cast<std::size_t>(n));
 	r.keys.resize(static_cast<std::size_t>(n));
 	r.bucketStarts.assign(2 * (kDepthBuckets + 1), 0);
@@ -1870,7 +2249,8 @@ bool presentCommands(raster::Frame &frame)
 {
 	g_entries.clear();
 	for (int i = frame.count - 1; i >= 0; i--) {
-		const Prim &prim = frame.prims[frame.order[static_cast<std::size_t>(i)]];
+		const std::int32_t index = frame.order[static_cast<std::size_t>(i)];
+		const Prim &prim = frame.prims[index];
 		if (prim.type != raster::kTriangle) continue;
 		gea::framework::graphics::TriangleEntry entry{};
 		entry.x0 = static_cast<std::int16_t>(prim.x[0] >> 4);
@@ -1880,8 +2260,9 @@ bool presentCommands(raster::Frame &frame)
 		entry.x2 = static_cast<std::int16_t>(prim.x[2] >> 4);
 		entry.y2 = static_cast<std::int16_t>(prim.y[2] >> 4);
 		entry.color = prim.color;
-		entry.rowY0 = prim.rowY0;
-		entry.rowY1 = prim.rowY1;
+		const std::uint32_t rows = frame.emittedRows[static_cast<std::size_t>(index)];
+		entry.rowY0 = static_cast<std::int16_t>(rows & 0xFFFFu);
+		entry.rowY1 = static_cast<std::int16_t>(rows >> 16);
 		g_entries.push_back(entry);
 	}
 	pd::DisplayPresentCommand commands[2];
@@ -1961,7 +2342,7 @@ void describeUnderlay(gea::framework::display::Underlay::Sink &sink, void *user)
 		if (!takeBlended && blended < count) {
 			const std::int32_t o = order[opaque];
 			const std::int32_t b = order[blended];
-			takeBlended = layers[b] < layers[o] || (layers[b] == layers[o] && frame.prims[b].key > frame.prims[o].key);
+			takeBlended = layers[b] < layers[o] || (layers[b] == layers[o] && frame.sortKeys[b] > frame.sortKeys[o]);
 		}
 		emit(takeBlended ? order[blended++] : order[opaque--]);
 	}
@@ -1997,8 +2378,10 @@ bool presentUnderlay(raster::Frame &frame, const std::vector<std::uint64_t> *has
 	int runFirst[kMaxRuns];
 	int runLast[kMaxRuns];
 	int runs = 0;
+	bool incremental = false;
 	const int hashRows = hash ? g_bandHashRows[hash == &g_bandHash[1] ? 1 : 0] : kBandHashRows;
 	if (hash && g_shownBandHashValid && g_shownBandHashRows == hashRows && g_shownBandHash.size() == hash->size() && gea::framework::display::Underlay::active()) {
+		incremental = true;
 		const int bands = static_cast<int>(hash->size());
 		for (int b = 0; b < bands; b++) {
 			if ((*hash)[b] == g_shownBandHash[b]) continue;
@@ -2020,6 +2403,22 @@ bool presentUnderlay(raster::Frame &frame, const std::vector<std::uint64_t> *has
 		runLast[0] = frame.height - 1;
 		runs = 1;
 	}
+	// Columns: those this frame's primitives reach and those the shown
+	// frame's did (to restore what they covered). Everything when the
+	// background changed, or without a hash to trust.
+	const int frameX0 = maxInt(frame.xMin, 0), frameX1 = minInt(frame.xMax, frame.width - 1);
+	int x0 = 0, x1 = frame.width - 1;
+	if (incremental && g_shownBandSeed == frame.bandSeed) {
+		x0 = minInt(frameX0 <= frameX1 ? frameX0 : INT_MAX, g_shownX0 <= g_shownX1 ? g_shownX0 : INT_MAX);
+		x1 = maxInt(frameX0 <= frameX1 ? frameX1 : INT_MIN, g_shownX0 <= g_shownX1 ? g_shownX1 : INT_MIN);
+		if (x0 > x1) {
+			x0 = 0;
+			x1 = frame.width - 1;
+		}
+	}
+	g_shownX0 = frameX0;
+	g_shownX1 = frameX1;
+	g_shownBandSeed = frame.bandSeed;
 	if (hash) {
 		g_shownBandHash = *hash;
 		g_shownBandHashRows = hashRows;
@@ -2032,7 +2431,7 @@ bool presentUnderlay(raster::Frame &frame, const std::vector<std::uint64_t> *has
 	// A background colour fills the frame before any triangle: every pixel of
 	// it is written, so the UI's refresh need not restore what was there.
 	gea::framework::display::Underlay::setOpaque(frame.background.mode != raster::kBackgroundNone);
-	for (int k = 0; k < runs; k++) canvas->markDirty(0, runFirst[k], frame.width - 1, runLast[k]);
+	for (int k = 0; k < runs; k++) canvas->markDirty(x0, runFirst[k], x1, runLast[k]);
 	return true;
 }
 #endif
@@ -2439,6 +2838,8 @@ void cameraProjectionRaw(double node, const float *elements, std::size_t count, 
 	slot->far = static_cast<float>(far);
 }
 
+static std::uint32_t g_backgroundImageSerial = 0;
+
 void sceneEnvironment(double scene, double background, double top, double bottom, double fog, double fogColor, double fogNear, double fogFar, double fogDensity)
 {
 	GEA3D_SYNC_BUILD();
@@ -2446,11 +2847,33 @@ void sceneEnvironment(double scene, double background, double top, double bottom
 	if (!slot) return;
 
 	Environment &env = slot->environment;
-	const int mode = static_cast<int>(background);
-	env.background.mode = static_cast<std::uint8_t>(std::clamp(mode, 0, 2));
+	const int mode = std::clamp(static_cast<int>(background), 0, 3);
+	env.background.mode = static_cast<std::uint8_t>(mode);
 	hexToRgb(top, env.background.top);
 	if (mode == raster::kBackgroundGradient) hexToRgb(bottom, env.background.bottom);
 	else std::memcpy(env.background.bottom, env.background.top, sizeof(env.background.top));
+	env.background.image.reset();
+	if (mode == raster::kBackgroundImage) {
+		// `bottom` names a buffer of RGB565 pixel pairs (the left pixel in the
+		// low half), converted once to the target's pixel format.
+		const Buffer *buffer = bufferAt(static_cast<int>(bottom));
+		if (buffer && !buffer->u32.empty()) {
+			auto image = std::make_shared<std::vector<Pixel>>(buffer->u32.size() * 2);
+			Pixel *out = image->data();
+			const auto convert = [](std::uint32_t rgb565) {
+				const int r = static_cast<int>((rgb565 >> 11) & 31), g = static_cast<int>((rgb565 >> 5) & 63), b = static_cast<int>(rgb565 & 31);
+				return raster::detail::packColor((r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2));
+			};
+			for (const std::uint32_t pair : buffer->u32) {
+				*out++ = convert(pair & 0xFFFFu);
+				*out++ = convert(pair >> 16);
+			}
+			env.background.image = std::move(image);
+			env.background.imageSerial = ++g_backgroundImageSerial;
+		} else {
+			env.background.mode = raster::kBackgroundFlat;
+		}
+	}
 	env.fog = static_cast<int>(fog);
 	std::uint8_t rgb[3];
 	hexToRgb(fogColor, rgb);
@@ -2504,32 +2927,13 @@ GEA3D_INLINE std::uint64_t mixHash(std::uint64_t h, std::uint64_t v)
 	return h * 0xBF58476D1CE4E5B9ull;
 }
 
-std::uint64_t primHash(const raster::Prim &p, bool opaque, bool withDepth, bool withKey)
-{
-	std::uint64_t h = 0xCBF29CE484222325ull;
-	for (int k = 0; k < 3; k++) h = mixHash(h, (static_cast<std::uint64_t>(static_cast<std::uint32_t>(p.x[k])) << 32) | static_cast<std::uint32_t>(p.y[k]));
-	h = mixHash(h, static_cast<std::uint64_t>(p.r[0]) | static_cast<std::uint64_t>(p.r[1]) << 8 | static_cast<std::uint64_t>(p.r[2]) << 16 |
-	                   static_cast<std::uint64_t>(p.g[0]) << 24 | static_cast<std::uint64_t>(p.g[1]) << 32 | static_cast<std::uint64_t>(p.g[2]) << 40 |
-	                   static_cast<std::uint64_t>(p.b[0]) << 48 | static_cast<std::uint64_t>(p.b[1]) << 56);
-	h = mixHash(h, static_cast<std::uint64_t>(p.b[2]) | static_cast<std::uint64_t>(p.type) << 8 | static_cast<std::uint64_t>(p.flags) << 16 |
-	                   static_cast<std::uint64_t>(p.alpha) << 24 | static_cast<std::uint64_t>(p.width) << 32 | static_cast<std::uint64_t>(p.color) << 40 |
-	                   static_cast<std::uint64_t>(opaque) << 56);
-	if (withDepth) {
-		std::uint32_t d[3];
-		std::memcpy(d, p.depth, sizeof(d));
-		h = mixHash(h, (static_cast<std::uint64_t>(d[0]) << 32) | d[1]);
-		h = mixHash(h, d[2]);
-	}
-	if (withKey) {
-		std::uint32_t key;
-		std::memcpy(&key, &p.key, sizeof(key));
-		h = mixHash(h, key);
-	}
-	return h;
-}
-
-// Band hashes of a sorted frame. Depth matters only to a depth-tested frame,
-// and the sort key only where blended primitives interleave by it.
+// Band hashes of a sorted frame, in emission order, from each primitive's
+// content hash (taken at emission, while its record was in cache) and its
+// place in the painter's order. A band's painter's order is fixed by its
+// primitives' depth buckets, layers and blend flags and their emission
+// order (the counting sort is stable), so this hashes what the band shows
+// without reading a record again: re-reading ~300 KB of records from PSRAM
+// cost ~3 ms a frame on the ESP32-P4.
 void hashBands(const raster::Frame &frame, std::vector<std::uint64_t> &out, int bandRows)
 {
 	const int bands = frame.height > 0 ? (frame.height + bandRows - 1) / bandRows : 0;
@@ -2539,14 +2943,29 @@ void hashBands(const raster::Frame &frame, std::vector<std::uint64_t> &out, int 
 	                         static_cast<std::uint64_t>(bg.top[2]) << 24 | static_cast<std::uint64_t>(bg.bottom[0]) << 32 |
 	                         static_cast<std::uint64_t>(bg.bottom[1]) << 40 | static_cast<std::uint64_t>(bg.bottom[2]) << 48 |
 	                         static_cast<std::uint64_t>(frame.depthBuffer) << 56);
+	seed = mixHash(seed, bg.image ? bg.imageSerial : 0u);
+	const_cast<raster::Frame &>(frame).bandSeed = seed;
 	out.assign(static_cast<std::size_t>(bands), seed);
-	const bool withDepth = frame.depthBuffer;
-	const bool withKey = frame.blendCount > 0;
+	const std::int32_t *buckets = g_renderer.keys.data();
+	const std::uint32_t *hashes = frame.primHashes.data();
+	if (!g_hashPrims) {
+		// Every band a primitive touches counts as changed.
+		const std::uint64_t changed = mixHash(seed, ++g_hashNonce);
+		for (int i = 0; i < frame.count; i++) {
+			const std::uint32_t rows = frame.emittedRows[static_cast<std::size_t>(i)];
+			const int first = maxInt(static_cast<std::int16_t>(rows & 0xFFFFu), 0);
+			const int last = minInt(static_cast<std::int16_t>(rows >> 16), frame.height - 1);
+			for (int b = first / bandRows; b <= last / bandRows && first <= last; b++) out[static_cast<std::size_t>(b)] = changed;
+		}
+		return;
+	}
 	for (int i = 0; i < frame.count; i++) {
-		const int first = maxInt(static_cast<std::int16_t>(frame.rows[i] & 0xFFFFu), 0);
-		const int last = minInt(static_cast<std::int16_t>(frame.rows[i] >> 16), frame.height - 1);
+		const std::uint32_t rows = frame.emittedRows[static_cast<std::size_t>(i)];
+		const int first = maxInt(static_cast<std::int16_t>(rows & 0xFFFFu), 0);
+		const int last = minInt(static_cast<std::int16_t>(rows >> 16), frame.height - 1);
 		if (first > last) continue;
-		const std::uint64_t h = primHash(frame.prims[frame.order[static_cast<std::size_t>(i)]], i < frame.opaqueCount, withDepth, withKey);
+		const std::uint32_t place = static_cast<std::uint32_t>(buckets[i]) ^ static_cast<std::uint32_t>(frame.layers[static_cast<std::size_t>(i)]) << 12 ^ static_cast<std::uint32_t>(frame.blended[static_cast<std::size_t>(i)]) << 31;
+		const std::uint64_t h = mixHash32(hashes[i], place);
 		for (int b = first / bandRows; b <= last / bandRows; b++) out[static_cast<std::size_t>(b)] = mixHash(out[static_cast<std::size_t>(b)], h);
 	}
 }
@@ -2579,6 +2998,32 @@ void buildFrame(int scene, int camera, int width, int height)
 		g_bandHashRows[r.building] = hint >= 4 && hint <= 32 ? hint : kBandHashRows;
 	}
 	hashBands(frame, g_bandHash[r.building], g_bandHashRows[r.building]);
+	if (g_hashPrims) {
+		// Did any drawn band repeat the previous frame's?
+		const std::vector<std::uint64_t> &now = g_bandHash[r.building], &before = g_bandHash[r.building ^ 1];
+		bool repeated = before.size() != now.size() || g_bandHashRows[0] != g_bandHashRows[1];
+		bool drew = false;
+		std::vector<std::uint8_t> &touched = r.bandTouched;
+		touched.assign(now.size(), 0);
+		const int rows = g_bandHashRows[r.building];
+		for (int i = 0; i < frame.count && !repeated; i++) {
+			const std::uint32_t span = frame.emittedRows[static_cast<std::size_t>(i)];
+			const int first = maxInt(static_cast<std::int16_t>(span & 0xFFFFu), 0);
+			const int last = minInt(static_cast<std::int16_t>(span >> 16), frame.height - 1);
+			for (int b = first / rows; b <= last / rows && first <= last; b++) touched[static_cast<std::size_t>(b)] = 1;
+		}
+		for (std::size_t b = 0; b < now.size() && !repeated; b++) {
+			if (!touched[b]) continue;
+			drew = true;
+			if (now[b] == before[b]) repeated = true;
+		}
+		if (drew && !repeated) {
+			g_hashPrims = false;
+			g_hashSkipLeft = kHashProbeFrames;
+		}
+	} else if (--g_hashSkipLeft <= 0) {
+		g_hashPrims = true;
+	}
 	g_frameSerial[r.building]++;
 #if GEA3D_ASYNC_PRESENT
 	prebuildStripLists(frame, r.building);
@@ -2812,7 +3257,7 @@ void drawElementsRaw(double positionBuffer,
 	const std::size_t indexCount = std::min(available, static_cast<std::size_t>(std::max(0.0, triangleCount)) * 3);
 	const Buffer *colors = bufferAt(geometry.color);
 	const float white[3] = {1, 1, 1};
-	transformVertices(modelView, positions->f32.data(), vertexCount, colors && colors->f32.size() >= vertexCount * 3 ? colors->f32.data() : nullptr, nullptr, surface, white, false, !shadesPerFace(surface, false));
+	transformVertices(modelView, positions->f32.data(), vertexCount, colors && colors->f32.size() >= vertexCount * 3 ? colors->f32.data() : nullptr, nullptr, surface, white, false, !shadesPerFace(surface, false), false);
 	emitTriangles(surface, indices ? vertexCount : std::min(vertexCount, indexCount), indices && !indices->u32.empty() ? indices->u32.data() : nullptr, indexCount, false);
 }
 

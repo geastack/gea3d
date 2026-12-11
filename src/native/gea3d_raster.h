@@ -29,6 +29,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -57,10 +58,15 @@ enum PrimFlag : std::uint8_t {
 
 // Screen coordinates are 28.4 fixed point; depth is near/w in (0, 1], larger
 // is nearer. Colours are 0..255 per vertex.
-struct Prim {
+// A primitive's record. On RGB565 targets it fills one 64-byte cache line
+// exactly: records live in PSRAM on the ESP32-P4, and an 84-byte record
+// straddled two lines, so building one wrote (and first fetched) both and
+// painting one read both. What the painter does not need sits in the
+// frame's side arrays: depths (Frame::depths), the sort key
+// (Frame::sortKeys) and the row range (Frame::emittedRows).
+struct alignas(sizeof(Pixel) <= 2 ? 64 : 4) Prim {
 	std::int32_t x[3];
 	std::int32_t y[3];
-	float depth[3];
 	std::uint8_t r[3];
 	std::uint8_t g[3];
 	std::uint8_t b[3];
@@ -69,26 +75,33 @@ struct Prim {
 	std::uint8_t alpha;
 	std::uint8_t width;  // lines: pixels across (1..3)
 	Pixel color;
-	std::int16_t rowY0;
-	std::int16_t rowY1;
-	// Painter's key: view distance of the primitive's farthest vertex.
-	float key;
 	// With kPrepared: edges 0->2, 0->1, 1->2 of the y-sorted corners, as
 	// x at the edge's first row centre and step per row (16.16 px).
 	std::int32_t edgeX[3];
 	std::int32_t edgeStep[3];
+};
+static_assert(sizeof(Pixel) > 2 || sizeof(Prim) == 64, "a record is one cache line");
+
+// A primitive's corner depths (near / w), in its corner order.
+struct PrimDepth {
+	float d[3];
 };
 
 enum BackgroundMode : std::uint8_t {
 	kBackgroundNone = 0,
 	kBackgroundFlat = 1,
 	kBackgroundGradient = 2,
+	kBackgroundImage = 3,
 };
 
 struct Background {
 	std::uint8_t mode = kBackgroundNone;
 	std::uint8_t top[3] = {0, 0, 0};
 	std::uint8_t bottom[3] = {0, 0, 0};
+	// kBackgroundImage: the frame's pixels, row by row, shared with the scene
+	// that set them; a frame of another size is filled with `top` instead.
+	std::shared_ptr<const std::vector<Pixel>> image;
+	std::uint32_t imageSerial = 0;
 };
 
 // One frame's sorted primitives, ready to rasterize any number of times.
@@ -102,13 +115,22 @@ struct Frame {
 	std::vector<Prim> primStore;
 	// Dense per-primitive sort inputs (emission order), so sorting never
 	// walks the primitive records.
+	// Painter's key per primitive: view distance of its farthest vertex.
 	std::vector<float> sortKeys;
+	std::vector<PrimDepth> depths;
+	// Per primitive, its content hash (taken at emission, for the band hashes).
+	std::vector<std::uint32_t> primHashes;
 	std::vector<std::uint8_t> blended;
 	// Per primitive, its object's renderOrder; the sort orders by it first
 	// when the frame holds more than one (minLayer < maxLayer).
 	std::vector<std::int32_t> layers;
 	int minLayer = 0;
 	int maxLayer = 0;
+	// Pixel columns the primitives reach (xMin > xMax: none), and the band
+	// hash of an empty band, which names the background.
+	int xMin = 0;
+	int xMax = -1;
+	std::uint64_t bandSeed = 0;
 	std::vector<std::uint32_t> emittedRows;
 	std::vector<std::int32_t> order;  // opaque nearest-first, then blended farthest-first
 	// Per sorted position: the primitive's row range packed as
@@ -185,6 +207,17 @@ GEA3D_INLINE float reciprocal(float value)
 	r = r * (2.0f - value * r);
 	return r;
 }
+#elif defined(__riscv) && defined(__riscv_flen) && __riscv_flen >= 32
+// Round to nearest, ties away from zero: FCVT.W.S with the RMM rounding mode
+// is that rounding in one instruction (GCC expands roundf to six, with a
+// range guard around a second conversion).
+GEA3D_INLINE std::int32_t roundToInt(float value)
+{
+	std::int32_t whole;
+	asm("fcvt.w.s %0, %1, rmm" : "=r"(whole) : "f"(value));
+	return whole;
+}
+GEA3D_INLINE float reciprocal(float value) { return 1.0f / value; }
 #else
 // Round to nearest, ties away from zero (VRINTA on FPv5, no libm call).
 GEA3D_INLINE std::int32_t roundToInt(float value) { return static_cast<std::int32_t>(__builtin_roundf(value)); }
@@ -269,10 +302,21 @@ GEA3D_INLINE Pixel packRgb(std::int32_t r, std::int32_t g, std::int32_t b)
 #endif
 }
 
+// The ESP32-P4's PIE spells the S3's vector ops `esp.*` (RISC-V), with no
+// zero-overhead `loopnez`; core's pixel.h only reads sdkconfig on Xtensa.
+#if defined(__riscv) && __has_include("sdkconfig.h")
+#include "sdkconfig.h"
+#endif
+#if defined(CONFIG_IDF_TARGET_ESP32P4) && !GEA_PIXEL_FORMAT_IS_8888 && !GEA_PIXEL_FORMAT_IS_GRAY
+#define GEA3D_P4_PIE_FILL 1
+#else
+#define GEA3D_P4_PIE_FILL 0
+#endif
+
 // A constant-colour run: paired 32-bit stores on 16-bit framebuffers.
 GEA3D_INLINE void fillPixels(Pixel *dst, int count, Pixel color)
 {
-#if GEA_PIXEL_PIE_FILL16 && !GEA_PIXEL_FORMAT_IS_8888 && !GEA_PIXEL_FORMAT_IS_GRAY
+#if (GEA_PIXEL_PIE_FILL16 || GEA3D_P4_PIE_FILL) && !GEA_PIXEL_FORMAT_IS_8888 && !GEA_PIXEL_FORMAT_IS_GRAY
 	// Raster rows average ~50 px, where the shared span fill spent ~90 of its
 	// ~108 cycles on a per-pixel head and tail and an 8-store pattern. Here the
 	// head and tail are at most three stores each (16/32/64-bit by address and
@@ -295,9 +339,22 @@ GEA3D_INLINE void fillPixels(Pixel *dst, int count, Pixel color)
 			dst += 4;
 			count -= 4;
 		}
-		const int vec = count >> 3;
+		int vec = count >> 3;
 		std::uint32_t lane = pair;
 		const std::uint32_t *lanePtr = &lane;
+#if GEA3D_P4_PIE_FILL
+		// count >= 9 after the heads, so vec >= 1 and the loop runs as do-while.
+		asm volatile(
+			"esp.vldbc.32.ip q0, %[lane], 0\n"
+			"1:\n"
+			"esp.vst.128.ip q0, %[dst], 16\n"
+			"addi %[vec], %[vec], -1\n"
+			"bnez %[vec], 1b\n"
+			// PIE address operands are compressed-register fields (x8-x15).
+			: [dst] "+cr"(dst), [vec] "+r"(vec), [lane] "+cr"(lanePtr)
+			:
+			: "memory");
+#else
 		asm volatile(
 			"ee.vldbc.32 q0, %[lane]\n"
 			"loopnez %[vec], 1f\n"
@@ -306,6 +363,7 @@ GEA3D_INLINE void fillPixels(Pixel *dst, int count, Pixel color)
 			: [dst] "+r"(dst)
 			: [lane] "r"(lanePtr), [vec] "r"(vec)
 			: "memory");
+#endif
 		count &= 7;
 	} else if ((reinterpret_cast<std::uintptr_t>(dst) & 2u) != 0 && count > 0) {
 		*dst++ = color;
@@ -595,6 +653,16 @@ GEA3D_INLINE void shadePixels(Pixel *dst, int count, std::int32_t r, std::int32_
 		return;
 	}
 #endif
+#if !GEA3D_PIE_SHADE
+	// Without vector shading, a short busy row is cheaper pixel by pixel than
+	// as flat runs: each run costs up to three integer divides (steadyFor).
+	// The CoreP4X's 3D shapes average ~7 px a row; ~240 cycles a row went to
+	// the run walk.
+	if (count <= 32) {
+		shadeEach(dst, count, r, g, b, dr, dg, db);
+		return;
+	}
+#endif
 	if (count < 4 * (changes + 1)) {
 		shadeEach(dst, count, r, g, b, dr, dg, db);
 		return;
@@ -637,20 +705,29 @@ enum class Occlusion : std::uint8_t {
 // included, so its own sort leaves them) and sets its edges up once, on the
 // frame-build core: every band the triangle crosses otherwise re-did this,
 // ~250 cycles a triangle a band on the ESP32-S3.
-inline void prepareTriangle(Prim &p)
+inline void prepareTriangle(Prim &p, PrimDepth &depth)
 {
 	if (p.type != kTriangle) return;
-	const auto swapCorners = [&p](int a, int b) {
-		std::swap(p.x[a], p.x[b]);
-		std::swap(p.y[a], p.y[b]);
-		std::swap(p.depth[a], p.depth[b]);
-		std::swap(p.r[a], p.r[b]);
-		std::swap(p.g[a], p.g[b]);
-		std::swap(p.b[a], p.b[b]);
-	};
-	if (p.y[0] > p.y[1]) swapCorners(0, 1);
-	if (p.y[0] > p.y[2]) swapCorners(0, 2);
-	if (p.y[1] > p.y[2]) swapCorners(1, 2);
+	// The order the three compare-and-swaps give, then one permuted write:
+	// swapping in place moved each byte channel separately (on RISC-V as
+	// misaligned halfword loads and stores).
+	int o[3] = {0, 1, 2};
+	if (p.y[o[0]] > p.y[o[1]]) std::swap(o[0], o[1]);
+	if (p.y[o[0]] > p.y[o[2]]) std::swap(o[0], o[2]);
+	if (p.y[o[1]] > p.y[o[2]]) std::swap(o[1], o[2]);
+	if (o[0] != 0 || o[1] != 1) {
+		const Prim c = p;
+		const PrimDepth d = depth;
+		for (int k = 0; k < 3; k++) {
+			const int from = o[k];
+			p.x[k] = c.x[from];
+			p.y[k] = c.y[from];
+			depth.d[k] = d.d[from];
+			p.r[k] = c.r[from];
+			p.g[k] = c.g[from];
+			p.b[k] = c.b[from];
+		}
+	}
 	if (p.y[2] == p.y[0]) return;  // no area: drawTriangle skips it
 	detail::Edge::setup(p.x[0], p.y[0], p.x[2], p.y[2], p.edgeX[0], p.edgeStep[0]);
 	if (p.y[1] != p.y[0]) detail::Edge::setup(p.x[0], p.y[0], p.x[1], p.y[1], p.edgeX[1], p.edgeStep[1]);
@@ -715,7 +792,7 @@ public:
 			if (!takeBlended && blended < band.count) {
 				const std::int32_t o = band.items[opaque];
 				const std::int32_t b = band.items[blended];
-				takeBlended = layers[b] < layers[o] || (layers[b] == layers[o] && frame_.prims[b].key > frame_.prims[o].key);
+				takeBlended = layers[b] < layers[o] || (layers[b] == layers[o] && frame_.sortKeys[b] > frame_.sortKeys[o]);
 			}
 			if (takeBlended) {
 				draw(frame_.prims[band.items[blended++]], true);
@@ -834,6 +911,9 @@ private:
 	void draw(const Prim &prim, bool blendPass)
 	{
 		if (prim.type != kLine) {
+#if !GEA3D_PIE_SHADE && !(GEA_PIXEL_FORMAT_IS_8888 || GEA_PIXEL_FORMAT_IS_GRAY)
+			if (painter_ && !blendPass && !useDepth_ && (prim.flags & (kSmooth | kPrepared)) == (kSmooth | kPrepared) && paintPreparedSmooth(prim)) return;
+#endif
 			drawTriangle(prim, blendPass);
 			return;
 		}
@@ -843,6 +923,62 @@ private:
 		}
 		drawLine(prim, blendPass);
 	}
+
+#if !GEA3D_PIE_SHADE && !(GEA_PIXEL_FORMAT_IS_8888 || GEA_PIXEL_FORMAT_IS_GRAY)
+	// drawTriangle for the painter's common case, an opaque smooth triangle
+	// the build prepared (corners sorted, edges set up), with its setup in
+	// locals. Through drawTriangle the same draw zeroed a SpanState and
+	// spilled a Walk on the stack, then called paintSmoothRows, which saved
+	// a dozen registers: the 3D demo's ~4,000 draws a frame average under
+	// four rows of two or three pixels, so that setup was most of a draw.
+	// False when it does not apply (no area in float, or colour steps too
+	// steep for 32-bit spans): drawTriangle draws it.
+	bool paintPreparedSmooth(const Prim &prim)
+	{
+		const std::int32_t X0 = prim.x[0], Y0 = prim.y[0];
+		const std::int32_t X1 = prim.x[1], Y1 = prim.y[1];
+		const std::int32_t X2 = prim.x[2], Y2 = prim.y[2];
+		const int yStart = (Y0 - 8 + 15) >> 4;
+		const int ySplit = (Y1 - 8 + 15) >> 4;
+		const int yEnd = (Y2 - 8 + 15) >> 4;
+		const int rowFirst = detail::maxInt(yStart, y0_);
+		const int rowLast = detail::minInt(yEnd - 1, y1_);
+		if (rowFirst > rowLast) return true;
+		const std::int64_t cross = static_cast<std::int64_t>(X1 - X0) * (Y2 - Y0) - static_cast<std::int64_t>(Y1 - Y0) * (X2 - X0);
+		if (cross == 0) return true;
+
+		// The planes as spanState sets them up.
+		const float sx[3] = {X0 * (1.0f / 16.0f), X1 * (1.0f / 16.0f), X2 * (1.0f / 16.0f)};
+		const float sy[3] = {Y0 * (1.0f / 16.0f), Y1 * (1.0f / 16.0f), Y2 * (1.0f / 16.0f)};
+		const float area = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0]);
+		if (area == 0.0f) return false;
+		const float invArea = detail::reciprocal(area);
+		detail::Plane pr, pg, pb;
+		pr.init(sx, sy, invArea, prim.r[0], prim.r[1], prim.r[2]);
+		pg.init(sx, sy, invArea, prim.g[0], prim.g[1], prim.g[2]);
+		pb.init(sx, sy, invArea, prim.b[0], prim.b[1], prim.b[2]);
+		const std::int32_t dr = static_cast<std::int32_t>(pr.dx * detail::kColorScale);
+		const std::int32_t dg = static_cast<std::int32_t>(pg.dx * detail::kColorScale);
+		const std::int32_t db = static_cast<std::int32_t>(pb.dx * detail::kColorScale);
+		const std::int64_t steepest = detail::maxInt(detail::maxInt(absStep(dr), absStep(dg)), absStep(db));
+		if (steepest * width_ >= 0x7F000000) return false;
+		const SmoothRows s{dr, dg, db, pr, pg, pb, base_, stride_};
+
+		const bool longLeft = cross > 0;
+		detail::Edge longEdge;
+		longEdge.at(prim.edgeX[0], prim.edgeStep[0], Y0, rowFirst);
+		detail::Edge shortEdge;
+		int row = rowFirst;
+		if (row < ySplit) {
+			shortEdge.at(prim.edgeX[1], prim.edgeStep[1], Y0, row);
+			row = paintSmoothSection(s, longEdge, shortEdge, longLeft, row, detail::minInt(ySplit - 1, rowLast));
+		}
+		if (row > rowLast || Y2 == Y1) return true;
+		shortEdge.at(prim.edgeX[2], prim.edgeStep[2], Y1, row);
+		paintSmoothSection(s, longEdge, shortEdge, longLeft, row, rowLast);
+		return true;
+	}
+#endif
 
 	void drawTriangle(const Prim &prim, bool blendPass)
 	{
@@ -869,6 +1005,12 @@ private:
 
 		// Painter's order without blending or depth: spans go straight to the band.
 		if (painter_ && !span.blend && !useDepth_) {
+#if !GEA3D_PIE_SHADE && !(GEA_PIXEL_FORMAT_IS_8888 || GEA_PIXEL_FORMAT_IS_GRAY)
+			if (span.smooth && span.shortSteps) {
+				paintSmoothRows(walk, span);
+				return;
+			}
+#endif
 			if (span.smooth) {
 				walkRows(walk, [this, &span](int row, int xa, int xb) { shadeRow(span, row, xa, xb - xa); });
 				return;
@@ -939,6 +1081,91 @@ private:
 		b = t;
 	}
 
+#if !GEA3D_PIE_SHADE && !(GEA_PIXEL_FORMAT_IS_8888 || GEA_PIXEL_FORMAT_IS_GRAY)
+	// A painter's Gouraud triangle on an RGB565 target without vector shading
+	// (the ESP32-P4): each row's start colour from the planes, as shadeRow
+	// takes it, then one packed pixel per step, so the pixels are shadeRow's.
+	// shadeRow's general span path (range checks, run detection, a call per
+	// row) ran ~240 instructions a row; the CoreP4X's 3D shapes average 7-15 px
+	// a row, so that overhead was most of the paint.
+	struct SmoothRows {
+		std::int32_t dr, dg, db;
+		detail::Plane pr, pg, pb;
+		Pixel *base;
+		int stride;
+	};
+
+	static GEA3D_INLINE void paintSmoothRow(const SmoothRows &s, int row, int xa, int xb)
+	{
+		const float px = static_cast<float>(xa) + 0.5f;
+		const float py = static_cast<float>(row) + 0.5f;
+		std::int32_t r = colorStart(s.pr, px, py);
+		std::int32_t g = colorStart(s.pg, px, py);
+		std::int32_t b = colorStart(s.pb, px, py);
+		const std::int32_t dr = s.dr, dg = s.dg, db = s.db;
+		const int count = xb - xa;
+		Pixel *dst = s.base + static_cast<std::ptrdiff_t>(row) * s.stride + xa;
+		const int last = count - 1;
+		const std::uint32_t ends = static_cast<std::uint32_t>(r | g | b | (r + dr * last) | (g + dg * last) | (b + db * last));
+		if ((ends & 0xFF000000u) != 0) {
+			for (int i = 0; i < count; i++) {
+				dst[i] = detail::packRgb(clampColor(r), clampColor(g), clampColor(b));
+				r += dr;
+				g += dg;
+				b += db;
+			}
+			return;
+		}
+		for (int i = 0; i < count; i++) {
+			dst[i] = detail::packRgb(r, g, b);
+			r += dr;
+			g += dg;
+			b += db;
+		}
+	}
+
+	// One section of rows between two edges, the row body inlined: written
+	// out rather than as walkRows with a lambda, which GCC compiled as a
+	// call per row reloading every captured value (the shapes average two
+	// or three pixels a row, so that call was most of the row's cost).
+	GEA3D_INLINE int paintSmoothSection(const SmoothRows &s, detail::Edge &longEdge, detail::Edge &shortEdge, bool longLeft, int row, int last)
+	{
+		detail::Edge left = longLeft ? longEdge : shortEdge;
+		detail::Edge right = longLeft ? shortEdge : longEdge;
+		const int first = x0_;
+		const int limit = x1_ + 1;
+		for (; row <= last; row++) {
+			const int xa = detail::maxInt(left.pixel(), first);
+			const int xb = detail::minInt(right.pixel(), limit);
+			if (xa < xb) paintSmoothRow(s, row, xa, xb);
+			left.advance();
+			right.advance();
+		}
+		longEdge = longLeft ? left : right;
+		return row;
+	}
+
+	void paintSmoothRows(const Walk &w, const SpanState &span)
+	{
+		const SmoothRows s{span.dr, span.dg, span.db, span.r, span.g, span.b, base_, stride_};
+		detail::Edge longEdge;
+		if (w.prepared) longEdge.at(w.prepared->edgeX[0], w.prepared->edgeStep[0], w.y0, w.rowFirst);
+		else longEdge.init(w.x0, w.y0, w.x2, w.y2, w.rowFirst);
+		detail::Edge shortEdge;
+		int row = w.rowFirst;
+		if (row < w.ySplit) {
+			if (w.prepared) shortEdge.at(w.prepared->edgeX[1], w.prepared->edgeStep[1], w.y0, row);
+			else shortEdge.init(w.x0, w.y0, w.x1, w.y1, row);
+			row = paintSmoothSection(s, longEdge, shortEdge, w.longLeft, row, detail::minInt(w.ySplit - 1, w.rowLast));
+		}
+		if (row > w.rowLast || w.y2 == w.y1) return;
+
+		if (w.prepared) shortEdge.at(w.prepared->edgeX[2], w.prepared->edgeStep[2], w.y1, row);
+		else shortEdge.init(w.x1, w.y1, w.x2, w.y2, row);
+		paintSmoothSection(s, longEdge, shortEdge, w.longLeft, row, w.rowLast);
+	}
+#endif
+
 	SpanState spanState(const Prim &prim, bool blendPass, int i0, int i1, int i2) const
 	{
 		SpanState span;
@@ -968,7 +1195,10 @@ private:
 			const std::int64_t steepest = detail::maxInt(detail::maxInt(absStep(span.dr), absStep(span.dg)), absStep(span.db));
 			span.shortSteps = steepest * width_ < 0x7F000000;
 		}
-		if (useDepth_) span.z.init(sx, sy, invArea, prim.depth[i0], prim.depth[i1], prim.depth[i2]);
+		if (useDepth_) {
+			const float *depth = frame_.depths[static_cast<std::size_t>(&prim - frame_.prims)].d;
+			span.z.init(sx, sy, invArea, depth[i0], depth[i1], depth[i2]);
+		}
 		return span;
 	}
 
@@ -1513,7 +1743,8 @@ private:
 
 		if (useDepth_) {
 			std::uint16_t &stored = depth_[static_cast<std::size_t>(local) * static_cast<std::size_t>(width_) + static_cast<std::size_t>(col)];
-			const float d = prim.depth[0] + (prim.depth[1] - prim.depth[0]) * t;
+			const float *ends = frame_.depths[static_cast<std::size_t>(&prim - frame_.prims)].d;
+			const float d = ends[0] + (ends[1] - ends[0]) * t;
 			const std::uint16_t depth = static_cast<std::uint16_t>(detail::clampFloat(d, 0.0f, 1.0f) * 65535.0f);
 			if (depthTest && depth <= stored) return;
 			if (!blendPass) stored = depth;
@@ -1534,6 +1765,14 @@ private:
 
 		const float span = frame_.height > 1 ? 1.0f / static_cast<float>(frame_.height - 1) : 0.0f;
 		const Pixel flat = detail::packColor(bg.top[0], bg.top[1], bg.top[2]);
+		const bool imaged = bg.mode == kBackgroundImage && bg.image && bg.image->size() == static_cast<std::size_t>(frame_.width) * static_cast<std::size_t>(frame_.height);
+		if (imaged) {
+			// Rows copied from the picture: a static backdrop costs one copy
+			// per row instead of rasterizing the geometry that drew it.
+			const Pixel *image = bg.image->data() + x0_;
+			for (int row = y0_; row <= y1_; row++) fillUncovered(row, flat, image + static_cast<std::ptrdiff_t>(row) * frame_.width);
+			return;
+		}
 		for (int row = y0_; row <= y1_; row++) {
 			Pixel color = flat;
 			if (bg.mode == kBackgroundGradient) {
@@ -1546,12 +1785,17 @@ private:
 
 	static GEA3D_INLINE int lerp(int a, int b, float t) { return static_cast<int>(static_cast<float>(a) + static_cast<float>(b - a) * t + 0.5f); }
 
-	void fillUncovered(int row, Pixel color)
+	// The row's uncovered pixels: `color`, or the same pixels of `source`.
+	void fillUncovered(int row, Pixel color, const Pixel *source = nullptr)
 	{
 		const int local = row - y0_;
 		Pixel *line = base_ + static_cast<std::ptrdiff_t>(row) * stride_ + x0_;
+		const auto put = [line, color, source](int x, int count) {
+			if (source) std::memcpy(line + x, source + x, static_cast<std::size_t>(count) * sizeof(Pixel));
+			else detail::fillPixels(line + x, count, color);
+		};
 		if (painter_ || !touched_[local]) {
-			detail::fillPixels(line, width_, color);
+			put(0, width_);
 			return;
 		}
 		if (openWords_[local] == 0) return;
@@ -1569,7 +1813,7 @@ private:
 			if (covered == 0) {
 				int runEnd = last;
 				while (runEnd < width_ && bits[runEnd >> 5] == 0) runEnd = detail::minInt(runEnd + 32, width_);
-				detail::fillPixels(line + x, runEnd - x, color);
+				put(x, runEnd - x);
 				x = runEnd;
 				continue;
 			}
@@ -1580,7 +1824,7 @@ private:
 				const std::uint32_t shifted = open >> bit;
 				const int length = shifted == (0xFFFFFFFFu >> bit) ? 32 - bit : detail::ctz(~shifted);
 				const int start = (word << 5) + bit;
-				detail::fillPixels(line + start, detail::minInt(start + length, last) - start, color);
+				put(start, detail::minInt(start + length, last) - start);
 				open = length >= 32 ? 0u : open & ~(((1u << length) - 1u) << bit);
 			}
 			x = last;
