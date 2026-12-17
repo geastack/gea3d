@@ -284,6 +284,12 @@ struct Plane {
 
 constexpr float kColorScale = 65536.0f;  // colours step in 16.16
 constexpr float kDepthScale = 65535.0f * 4096.0f;  // depth steps in 16.12
+// Line depth is scaled by this before the depth test, so an outline lying
+// on a face wins instead of tying it pixel by pixel. Depth grows toward the
+// camera (near/w with a perspective camera, where this pulls the line about
+// 0.4% of its distance nearer). Only depth-tested lines see it: a depth
+// buffer, or a blended pass.
+constexpr float kLineDepthPull = 1.004f;
 
 // 8-bit channels to a native pixel, truncating like the rest of the canvas.
 GEA3D_INLINE Pixel packColor(int r, int g, int b)
@@ -1744,7 +1750,7 @@ private:
 		if (useDepth_) {
 			std::uint16_t &stored = depth_[static_cast<std::size_t>(local) * static_cast<std::size_t>(width_) + static_cast<std::size_t>(col)];
 			const float *ends = frame_.depths[static_cast<std::size_t>(&prim - frame_.prims)].d;
-			const float d = ends[0] + (ends[1] - ends[0]) * t;
+			const float d = (ends[0] + (ends[1] - ends[0]) * t) * detail::kLineDepthPull;
 			const std::uint16_t depth = static_cast<std::uint16_t>(detail::clampFloat(d, 0.0f, 1.0f) * 65535.0f);
 			if (depthTest && depth <= stored) return;
 			if (!blendPass) stored = depth;
