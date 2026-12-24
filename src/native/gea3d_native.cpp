@@ -40,10 +40,18 @@
 #include "freertos/task.h"
 #include "esp_memory_utils.h"
 #include "esp_heap_caps.h"
+#include "esp_timer.h"
 #include "freertos/idf_additions.h"
+#if defined(GEA3D_BACKDROP_CACHE_KB) && GEA3D_BACKDROP_CACHE_KB > 0
+#include "gea3d_backdrop.h"
+#define GEA3D_CACHE_BACKDROP 1
+#endif
 #define GEA3D_ASYNC_PRESENT 1
 #else
 #define GEA3D_ASYNC_PRESENT 0
+#endif
+#ifndef GEA3D_CACHE_BACKDROP
+#define GEA3D_CACHE_BACKDROP 0
 #endif
 
 #if GEA3D_ASYNC_PRESENT
@@ -480,6 +488,9 @@ struct Renderer {
 Renderer g_renderer;
 // Bumped each time a frame slot is rebuilt; keys the per-frame strip lists.
 std::uint32_t g_frameSerial[2] = {0, 0};
+#if GEA3D_CACHE_BACKDROP
+raster::BackdropPlan g_backdropPlans[2];
+#endif
 // Per frame slot, a content hash of each kBandHashRows-row band: what its
 // primitives draw there, in draw order. A composited frame marks dirty only
 // the bands that differ from the frame on screen.
@@ -1681,12 +1692,88 @@ void drawNode(const Node &node)
 	}
 }
 
+#if GEA3D_CACHE_BACKDROP
+// The first unlit mesh can remain camera-relative for many frames. The
+// previous contents of this build slot survive until emission starts.
+// Reuse that prefix in place only when all projection inputs still match.
+struct PrefixKey {
+	float mv[16], projection[16], near, far;
+	int width, height, geometry, capacity, layer;
+	Material material;
+	int culled, depth, hash;
+};
+struct Prefix {
+	PrefixKey key{};
+	Stats stats{};
+	int count = 0, xMin = 0, xMax = 0;
+};
+Prefix prefixes[2];
+
+void invalidatePrefixes(int geometry, int buffer)
+{
+	for (auto &entry : prefixes) {
+		if (!entry.count) continue;
+		const Geometry *g = lookup(g_geometries, entry.key.geometry);
+		if (!g || geometry == entry.key.geometry || (buffer >= 0 &&
+		    (buffer == g->position || buffer == g->color || buffer == g->index || buffer == g->normal)))
+			entry.count = 0;
+	}
+}
+
+bool firstMesh(Renderer &r, const Node &node, int previous)
+{
+	const Material *m = lookup(g_materials, node.material);
+	if (node.kind != kNodeMesh || node.instanced || !m || m->shade != 0 ||
+	    !(m->flags & kMaterialVisible) || (m->flags & kMaterialFog)) return false;
+	PrefixKey key{};
+	math::multiplyAffine(key.mv, r.view.view, node.world);
+	std::memcpy(key.projection, r.view.projection, sizeof(key.projection));
+	key.near = r.view.near;
+	key.far = r.view.far;
+	key.width = r.view.width;
+	key.height = r.view.height;
+	key.geometry = node.geometry;
+	key.capacity = r.capacity;
+	key.layer = node.renderOrder;
+	key.material = *m;
+	key.culled = node.frustumCulled;
+	key.depth = r.depthBuffer;
+	key.hash = g_hashPrims;
+	auto &entry = prefixes[r.building];
+	auto &frame = r.frame();
+	if (previous && !std::memcmp(&key, &entry.key, sizeof(key))) {
+		frame.count = previous;
+		frame.minLayer = frame.maxLayer = key.layer;
+		frame.xMin = entry.xMin;
+		frame.xMax = entry.xMax;
+		r.stats = entry.stats;
+	} else {
+		drawNode(node);
+		entry.key = key;
+		entry.xMin = frame.xMin;
+		entry.xMax = frame.xMax;
+		entry.stats = r.stats;
+	}
+	entry.count = frame.count;
+	return true;
+}
+#else
+inline void invalidatePrefixes(int, int) {}
+#endif
+
 // ---------------------------------------------------------------- frame setup
 
 void beginFrameState(int width, int height)
 {
 	Renderer &r = g_renderer;
+#if GEA3D_CACHE_BACKDROP
+	prefixes[r.building].count = 0;
+	g_backdropPlans[r.building].generation = 0;
+	g_backdropPlans[r.building].previous = 0;
+#endif
 	raster::Frame &frame = r.frame();
+	frame.stripSerial = 0;
+	frame.stripCoverage = false;
 	frame.count = 0;
 	frame.opaqueCount = 0;
 	frame.blendCount = 0;
@@ -2071,7 +2158,16 @@ struct StripLists {
 // the strip height the painter last used (g_stripRowsHint), so the painter
 // core no longer spends ~0.75 ms a frame on them.
 StripLists g_stripLists[2];
-void prebuildStripLists(const raster::Frame &frame, int slot)
+#if GEA3D_CACHE_BACKDROP
+struct BackdropStorage {
+	static constexpr std::size_t limit = GEA3D_BACKDROP_CACHE_KB * 1024u;
+	static void *allocate(std::size_t bytes) { return heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT); }
+	static void release(void *ptr) { heap_caps_free(ptr); }
+};
+raster::BackdropCache<BackdropStorage> g_backdrop;
+std::uint64_t g_shownGeneration = 0;
+#endif
+void prebuildStripLists(const raster::Frame &frame, int slot, bool buildingAhead)
 {
 	const int rows = g_stripRowsHint.load(std::memory_order_relaxed);
 	if (rows <= 0 || slot < 0 || slot > 1) return;
@@ -2081,6 +2177,30 @@ void prebuildStripLists(const raster::Frame &frame, int slot)
 	cache.frame = &frame;
 	cache.serial = g_frameSerial[slot];
 	cache.rows = rows;
+#if GEA3D_CACHE_BACKDROP
+	// Only the async build guarantees the opposite slot is the immutable
+	// frame currently being shown. A lazily built strip list has no plan.
+	if (!buildingAhead || !raster::BackdropPlan::eligible(frame)) return;
+	static std::uint64_t generation = 0;
+	auto &plan = g_backdropPlans[slot];
+	plan.generation = ++generation;
+	const auto &prior = g_stripLists[slot ^ 1];
+	const auto previous = g_backdropPlans[slot ^ 1].generation;
+	if (!previous || prior.rows != rows || prior.bands.starts.size() != cache.bands.starts.size()) return;
+	plan.previous = previous;
+	plan.shared.resize(cache.bands.starts.size() - 1);
+	raster::BackdropPlan::Matches matches;
+	// Identical inputs guarantee the prefix in both slots is identical.
+	// Avoid pulling those records from PSRAM just to compare them.
+	const auto &a = prefixes[slot], &b = prefixes[slot ^ 1];
+	if (a.count && a.count == b.count && !std::memcmp(&a.key, &b.key, sizeof(a.key))) {
+		for (int i = 0; i < a.count && i < 1024; ++i) matches.bits[i >> 5] |= 1u << (i & 31);
+	}
+	for (int i = 0; i < static_cast<int>(plan.shared.size()); ++i)
+		plan.shared[i] = raster::BackdropPlan::common(frame, bandList(cache.bands, i), *prior.frame, bandList(prior.bands, i), matches);
+#else
+	(void)buildingAhead;
+#endif
 }
 
 // Second-core share of a staged strip (rasterizePainterInPlace). Lantern on
@@ -2099,9 +2219,6 @@ void prebuildStripLists(const raster::Frame &frame, int slot)
 #define GEA3D_SPLIT_STRIPS 0
 #endif
 #endif
-#ifndef GEA3D_SPLIT_EIGHTHS
-#define GEA3D_SPLIT_EIGHTHS 3
-#endif
 constexpr int kSplitMinRows = 8;
 struct SplitJob {
 	const raster::Frame *frame;
@@ -2115,6 +2232,14 @@ SemaphoreHandle_t g_splitWork = nullptr;
 SemaphoreHandle_t g_splitDone = nullptr;
 TaskHandle_t g_splitTask = nullptr;
 bool g_splitFailed = false;
+#if GEA3D_SPLIT_STRIPS
+// Only the app task spends this budget. The builder publishes its finish
+// time through the build-done semaphore. Reserve most of the measured
+// slack for scanout, varying geometry, and shared-cache contention.
+std::atomic<bool> g_sceneBuilding{false};
+std::int64_t g_buildStartUs = 0, g_buildEndUs = 0;
+std::int64_t g_shareUs = 0;
+#endif
 
 void splitTaskMain(void *)
 {
@@ -2137,7 +2262,8 @@ bool ensureSplitTask()
 	g_splitDone = xSemaphoreCreateBinary();
 	if (!g_splitWork || !g_splitDone) return false;
 	const BaseType_t core = xPortGetCoreID() == 0 ? 1 : 0;
-	const UBaseType_t priority = uxTaskPriorityGet(nullptr) + 1;
+	// The S3 runtime can already run at the highest FreeRTOS priority.
+	const UBaseType_t priority = std::min<UBaseType_t>(uxTaskPriorityGet(nullptr) + 1, configMAX_PRIORITIES - 1);
 	if (createWorker(splitTaskMain, "gea3d_split", 6144, priority, &g_splitTask, core) != pdPASS || !g_splitTask) {
 		g_splitTask = nullptr;
 		return false;
@@ -2151,13 +2277,33 @@ bool ensureSplitTask()
 bool paintShared(const raster::Frame &frame, const raster::BandList &list, Pixel *base, int stride, int x0, int y0, int x1, int y1)
 {
 	const int rows = y1 - y0 + 1;
+#if GEA3D_SPLIT_STRIPS
+	const bool building = g_sceneBuilding.load(std::memory_order_acquire);
+	if (building && (g_shareUs <= 0 || list.count < 4)) return false;
+#endif
 	if (rows < kSplitMinRows || !ensureSplitTask()) return false;
-	const int mid = y1 + 1 - (rows * GEA3D_SPLIT_EIGHTHS) / 8;
+#if defined(GEA3D_SPLIT_EIGHTHS)
+	const int helperRows = (rows * GEA3D_SPLIT_EIGHTHS) / 8;
+#elif defined(CONFIG_IDF_TARGET_ESP32S3)
+	// The S3 helper also handles scanout. Two rows
+	// per 12-row strip minimized frame time in the WB-B workload.
+	const int helperRows = rows / 6;
+#else
+	const int helperRows = (rows * 3) / 8;
+#endif
+	if (helperRows <= 0 || helperRows >= rows) return false;
+#if GEA3D_SPLIT_STRIPS
+	const auto startUs = building ? esp_timer_get_time() : 0;
+#endif
+	const int mid = y1 + 1 - helperRows;
 	g_splitJob = SplitJob{&frame, list, base, stride, x0, mid, x1, y1};
 	xSemaphoreGive(g_splitWork);
 	raster::Rasterizer upper(frame, g_renderer.scratch, base, stride, x0, y0, x1, mid - 1, raster::Occlusion::kPainter);
 	upper.runPainter(list);
 	xSemaphoreTake(g_splitDone, portMAX_DELAY);
+#if GEA3D_SPLIT_STRIPS
+	if (building) g_shareUs -= esp_timer_get_time() - startUs;
+#endif
 	return true;
 }
 
@@ -2209,6 +2355,9 @@ bool rasterizePainterInPlace(const raster::Frame &frame, Pixel *base, int stride
 		}
 		list = raster::BandList{items.data(), static_cast<int>(items.size()), opaque};
 	}
+#if GEA3D_CACHE_BACKDROP
+	if (listed && g_backdrop.paint(frame, list, g_renderer.scratch, base, stride, x0, y0, x1, y1, g_stripLists[slot].rows, g_backdropPlans[slot])) return true;
+#endif
 	if (paintShared(frame, list, base, stride, x0, y0, x1, y1)) return true;
 	raster::Rasterizer rasterizer(frame, g_renderer.scratch, base, stride, x0, y0, x1, y1, raster::Occlusion::kPainter);
 	rasterizer.runPainter(list);
@@ -2380,11 +2529,27 @@ bool presentUnderlay(raster::Frame &frame, const std::vector<std::uint64_t> *has
 	int runs = 0;
 	bool incremental = false;
 	const int hashRows = hash ? g_bandHashRows[hash == &g_bandHash[1] ? 1 : 0] : kBandHashRows;
+#if GEA3D_CACHE_BACKDROP
+	const int slot = hash == &g_bandHash[1] ? 1 : 0;
+	const auto &plan = g_backdropPlans[slot];
+	const bool sameGrid = hash && &frame == &g_renderer.frames[slot] && plan.previous &&
+	                      plan.previous == g_shownGeneration && hashRows == g_stripLists[slot].rows &&
+	                      plan.shared.size() == hash->size();
+	g_shownGeneration = hash && &frame == &g_renderer.frames[slot] ? plan.generation : 0;
+#endif
 	if (hash && g_shownBandHashValid && g_shownBandHashRows == hashRows && g_shownBandHash.size() == hash->size() && gea::framework::display::Underlay::active()) {
 		incremental = true;
 		const int bands = static_cast<int>(hash->size());
 		for (int b = 0; b < bands; b++) {
 			if ((*hash)[b] == g_shownBandHash[b]) continue;
+#if GEA3D_CACHE_BACKDROP
+			// A moving depth range can change bucket hashes while leaving
+			// every projected primitive and its draw order identical. Both
+			// lists must end here, or a foreground object appeared/disappeared.
+			if (sameGrid && plan.shared[b] > 0 &&
+			    plan.shared[b] == bandList(g_stripLists[slot].bands, b).count &&
+			    plan.shared[b] == bandList(g_stripLists[slot ^ 1].bands, b).count) continue;
+#endif
 			if (runs > 0 && runLast[runs - 1] == b - 1) {
 				runLast[runs - 1] = b;
 			} else if (runs < kMaxRuns) {
@@ -2567,14 +2732,18 @@ bool g_buildFailed = false;
 // The slot holding a finished frame not yet presented, or -1.
 int g_readyFrame = -1;
 
-void buildFrame(int scene, int camera, int width, int height);
+void buildFrame(int scene, int camera, int width, int height, bool buildingAhead);
 
 void buildTaskMain(void *)
 {
 	for (;;) {
 		xSemaphoreTake(g_buildWork, portMAX_DELAY);
-		buildFrame(g_buildJob.scene, g_buildJob.camera, g_buildJob.width, g_buildJob.height);
+		buildFrame(g_buildJob.scene, g_buildJob.camera, g_buildJob.width, g_buildJob.height, true);
 		g_renderer.stats.composited = 1;
+#if GEA3D_SPLIT_STRIPS
+		g_buildEndUs = esp_timer_get_time();
+		g_sceneBuilding.store(false, std::memory_order_release);
+#endif
 		xSemaphoreGive(g_buildDone);
 	}
 }
@@ -2603,7 +2772,19 @@ bool ensureBuildTask()
 void waitBuild()
 {
 	if (!g_buildInFlight) return;
+#if GEA3D_SPLIT_STRIPS
+	const auto arrivedUs = esp_timer_get_time();
+#endif
 	xSemaphoreTake(g_buildDone, portMAX_DELAY);
+#if GEA3D_SPLIT_STRIPS
+	// A narrow lead disappeared in cache contention on the S3. Reserve
+	// a quarter of the last build time before lending any strips, and
+	// cap the credit so a paused app cannot bankroll a whole scene.
+	const auto slack = arrivedUs - g_buildEndUs;
+	const auto duration = g_buildEndUs - g_buildStartUs;
+	const auto margin = std::max<std::int64_t>(1000, duration / 4);
+	g_shareUs = slack > margin ? std::min((slack - margin) / 4, duration / 8) : 0;
+#endif
 	g_buildInFlight = false;
 }
 
@@ -2626,6 +2807,7 @@ double createBuffer()
 void deleteBuffer(double buffer)
 {
 	GEA3D_SYNC_BUILD();
+	invalidatePrefixes(-1, static_cast<int>(buffer));
 	Buffer *slot = lookup(g_buffers, buffer);
 	if (slot) *slot = Buffer();
 }
@@ -2633,6 +2815,7 @@ void deleteBuffer(double buffer)
 void bufferDataF32Raw(double buffer, const float *data, std::size_t count)
 {
 	GEA3D_SYNC_BUILD();
+	invalidatePrefixes(-1, static_cast<int>(buffer));
 	Buffer *slot = lookup(g_buffers, buffer);
 	if (!slot) return;
 	slot->f32.assign(data, data + count);
@@ -2642,6 +2825,7 @@ void bufferDataF32Raw(double buffer, const float *data, std::size_t count)
 void bufferDataU32Raw(double buffer, const std::uint32_t *data, std::size_t count)
 {
 	GEA3D_SYNC_BUILD();
+	invalidatePrefixes(-1, static_cast<int>(buffer));
 	Buffer *slot = lookup(g_buffers, buffer);
 	if (!slot) return;
 	slot->u32.assign(data, data + count);
@@ -2659,6 +2843,7 @@ double createGeometry()
 void deleteGeometry(double geometry)
 {
 	GEA3D_SYNC_BUILD();
+	invalidatePrefixes(static_cast<int>(geometry), -1);
 	Geometry *slot = lookup(g_geometries, geometry);
 	if (slot) *slot = Geometry();
 }
@@ -2666,6 +2851,7 @@ void deleteGeometry(double geometry)
 void geometryBuffers(double geometry, double position, double index, double color, double normal)
 {
 	GEA3D_SYNC_BUILD();
+	invalidatePrefixes(static_cast<int>(geometry), -1);
 	Geometry *slot = lookup(g_geometries, geometry);
 	if (!slot) return;
 	slot->position = static_cast<int>(position);
@@ -2971,11 +3157,14 @@ void hashBands(const raster::Frame &frame, std::vector<std::uint64_t> &out, int 
 }
 
 // Builds the scene into frames[building] (no present).
-void buildFrame(int scene, int camera, int width, int height)
+void buildFrame(int scene, int camera, int width, int height, [[maybe_unused]] bool buildingAhead)
 {
 	Node &sceneNode = g_nodes[static_cast<std::size_t>(scene)];
 	Node &cameraNode = g_nodes[static_cast<std::size_t>(camera)];
 	Renderer &r = g_renderer;
+#if GEA3D_CACHE_BACKDROP
+	const int previous = prefixes[r.building].count;
+#endif
 	beginFrameState(width, height);
 	r.legacyActive = false;
 	raster::Frame &frame = r.frame();
@@ -2989,7 +3178,11 @@ void buildFrame(int scene, int camera, int width, int height)
 	setProjection(cameraNode.projection, cameraNode.near, cameraNode.far);
 
 	for (const int id : r.lightNodes) addLight(g_nodes[static_cast<std::size_t>(id)]);
-	for (const int id : r.drawables) drawNode(g_nodes[static_cast<std::size_t>(id)]);
+	auto it = r.drawables.begin();
+#if GEA3D_CACHE_BACKDROP
+	if (buildingAhead && it != r.drawables.end() && firstMesh(r, g_nodes[*it], previous)) ++it;
+#endif
+	for (; it != r.drawables.end(); ++it) drawNode(g_nodes[static_cast<std::size_t>(*it)]);
 
 	sortFrame();
 	r.stats.primitives = frame.count;
@@ -3026,7 +3219,9 @@ void buildFrame(int scene, int camera, int width, int height)
 	}
 	g_frameSerial[r.building]++;
 #if GEA3D_ASYNC_PRESENT
-	prebuildStripLists(frame, r.building);
+	raster::prepareStrips(frame, g_stripRowsHint.load(std::memory_order_relaxed));
+	frame.stripCoverage = true;
+	prebuildStripLists(frame, r.building, buildingAhead);
 #endif
 }
 }  // namespace
@@ -3046,7 +3241,7 @@ double drawScene(double scene, double camera, double width, double height)
 		if (g_readyFrame < 0) {
 			// First frame (or after a synchronous one): nothing built ahead.
 			waitForPresent();
-			buildFrame(sceneId, cameraId, w, h);
+			buildFrame(sceneId, cameraId, w, h, false);
 			g_readyFrame = r.building;
 		}
 		raster::Frame &shown = r.frames[g_readyFrame];
@@ -3060,6 +3255,10 @@ double drawScene(double scene, double camera, double width, double height)
 			g_buildJob = BuildJob{sceneId, cameraId, w, h};
 			g_buildInFlight = true;
 			g_readyFrame = r.building;
+#if GEA3D_SPLIT_STRIPS
+			g_buildStartUs = esp_timer_get_time();
+			g_sceneBuilding.store(true, std::memory_order_release);
+#endif
 			xSemaphoreGive(g_buildWork);
 			return count;
 		}
@@ -3068,7 +3267,7 @@ double drawScene(double scene, double camera, double width, double height)
 	}
 #endif
 
-	buildFrame(sceneId, cameraId, w, h);
+	buildFrame(sceneId, cameraId, w, h, false);
 	const int count = r.frame().count;
 	return present(&g_bandHash[r.building]) ? count : -1;
 }

@@ -72,6 +72,23 @@ Gea's underlay hook, or into an image target. The browser preview bridge in
 `src/native/api.web.ts` uses Canvas 2D and requires the bundler to select it
 instead of `src/native/api.ts`; it is not a WebGL renderer.
 
+## ESP32 backdrop cache
+
+Set `GEA3D_BACKDROP_CACHE_KB` in the app's board-specific `defines` to
+budget PSRAM for compressed backdrop strips. The default is off. For
+example, Neon Drift uses a 640 KiB limit on the Viewe WB-B. The renderer
+allocates the strip table and compressed runs on demand. The two frame
+plans also store one integer per strip each.
+
+The asynchronous strip painter detects the farthest opaque primitives
+that keep the same projected geometry, colors and draw order across
+consecutive frames. It reuses that layer after three matches and paints
+moving objects and UI over it. Changes to the camera that move projected
+geometry invalidate the affected strips. Depth testing, blended strips,
+transparent or image backgrounds, partial strips and allocation failures
+use normal rendering. Profile the result on the target, since a constantly
+moving camera can leave little to reuse.
+
 ## Development
 
 ```sh
