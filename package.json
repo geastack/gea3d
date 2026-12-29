@@ -1,6 +1,6 @@
 {
   "name": "@geastack/gea3d",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "type": "module",
   "description": "Typed Three.js-style scene graph and native software 3D renderer for Gea devices",
   "exports": {
@@ -12,10 +12,11 @@
     "./native/*": "./src/native/*"
   },
   "scripts": {
-    "check": "tsc --noEmit"
+    "check": "tsc --noEmit",
+    "ci:test": "npm run check && sh scripts/test-native.sh"
   },
   "dependencies": {
-    "@geastack/core": "^0.1.92"
+    "@geastack/core": "^0.1.96"
   },
   "devDependencies": {
     "typescript": "^5.9.3"

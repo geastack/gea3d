@@ -28,6 +28,7 @@
 #include "pixel.h"
 
 #include <cstdint>
+#include <atomic>
 #include <cstring>
 #include <memory>
 #include <utility>
@@ -104,8 +105,38 @@ struct Background {
 	std::uint32_t imageSerial = 0;
 };
 
+namespace detail {
+struct Plane {
+	float base = 0.0f;
+	float dx = 0.0f;
+	float dy = 0.0f;
+
+	GEA3D_INLINE void init(const float *sx, const float *sy, float invArea, float a0, float a1, float a2)
+	{
+		const float e1 = a1 - a0;
+		const float e2 = a2 - a0;
+		dx = (e1 * (sy[2] - sy[0]) - e2 * (sy[1] - sy[0])) * invArea;
+		dy = (e2 * (sx[1] - sx[0]) - e1 * (sx[2] - sx[0])) * invArea;
+		base = a0 - sx[0] * dx - sy[0] * dy;
+	}
+
+	GEA3D_INLINE float at(float px, float py) const { return base + px * dx + py * dy; }
+};
+
+}  // namespace detail
+
+struct TriangleSetup {
+	detail::Plane r, g, b;
+	std::int32_t dr, dg, db;
+};
+
 // One frame's sorted primitives, ready to rasterize any number of times.
 struct Frame {
+	// Strip scheduling stays separate from the 64-byte RGB565 primitive.
+	std::uint32_t stripSerial = 0;
+	int stripRows = 0;
+	bool stripCoverage = false;
+
 	// Primitive records: the fixed pool (faster memory, when set) until a
 	// frame outgrows it, then primStore on the heap.
 	Prim *prims = nullptr;
@@ -152,6 +183,10 @@ struct Frame {
 // remembers its shape and which rows the last region touched, so the next
 // region of the same shape clears only those.
 struct Scratch {
+	// Each painter owns its scratch, including when a strip is split.
+	std::uint32_t stripSerial = 0;
+	std::vector<int> setupIndex;
+	std::vector<TriangleSetup> setups;
 	std::vector<std::uint32_t> coverage;
 	std::vector<std::uint16_t> depth;
 	std::uint32_t *fixed = nullptr;
@@ -265,23 +300,6 @@ struct Edge {
 };
 
 // value(px, py) = base + px * dx + py * dy over one triangle.
-struct Plane {
-	float base = 0.0f;
-	float dx = 0.0f;
-	float dy = 0.0f;
-
-	GEA3D_INLINE void init(const float *sx, const float *sy, float invArea, float a0, float a1, float a2)
-	{
-		const float e1 = a1 - a0;
-		const float e2 = a2 - a0;
-		dx = (e1 * (sy[2] - sy[0]) - e2 * (sy[1] - sy[0])) * invArea;
-		dy = (e2 * (sx[1] - sx[0]) - e1 * (sx[2] - sx[0])) * invArea;
-		base = a0 - sx[0] * dx - sy[0] * dy;
-	}
-
-	GEA3D_INLINE float at(float px, float py) const { return base + px * dx + py * dy; }
-};
-
 constexpr float kColorScale = 65536.0f;  // colours step in 16.16
 constexpr float kDepthScale = 65535.0f * 4096.0f;  // depth steps in 16.12
 
@@ -494,13 +512,22 @@ GEA3D_INLINE void shadeEach(Pixel *dst, int count, std::int32_t r, std::int32_t 
 // 0..0xFFFFFF, (r >> 8) & 0xF800 == (r >> 19) << 11 and likewise for green
 // and blue, which needs shifts only, no mask registers. Two groups of four
 // are narrowed to 16-bit lanes with one unzip and stored with one 128-bit
-// store. q0-q2 hold the channels, q6 streams the 4-pixel steps from memory;
+// store. q0-q2 hold the channels, q5/q6 hold the red and green steps;
 // q registers are caller-saved and switched lazily by the IDF port.
 // dst must be 16-byte aligned; count8 >= 1 groups of eight.
-GEA3D_INLINE void shadePie(Pixel *dst, int count8, std::int32_t r, std::int32_t g, std::int32_t b, std::int32_t dr, std::int32_t dg, std::int32_t db)
+// The mask selects the first n pixels of a group. Masked stores merge
+// with the existing pixels before writing, including single-group spans.
+alignas(16) inline const std::uint16_t prefixMask[9][8] = {
+	{}, {65535}, {65535,65535}, {65535,65535,65535}, {65535,65535,65535,65535},
+	{65535,65535,65535,65535,65535}, {65535,65535,65535,65535,65535,65535},
+	{65535,65535,65535,65535,65535,65535,65535}, {65535,65535,65535,65535,65535,65535,65535,65535},
+};
+
+template<bool Mask = false>
+GEA3D_INLINE void shadePie(Pixel *dst, int count8, std::int32_t r, std::int32_t g, std::int32_t b, std::int32_t dr, std::int32_t dg, std::int32_t db, int lead = 0, int end = 8)
 {
 	alignas(16) std::int32_t start[12] = {r, r + dr, r + 2 * dr, r + 3 * dr, g, g + dg, g + 2 * dg, g + 3 * dg, b, b + db, b + 2 * db, b + 3 * db};
-	alignas(16) std::int32_t step[12] = {4 * dr, 4 * dr, 4 * dr, 4 * dr, 4 * dg, 4 * dg, 4 * dg, 4 * dg, 4 * db, 4 * db, 4 * db, 4 * db};
+	std::int32_t step[3] = {4 * dr, 4 * dg, 4 * db};
 	const std::int32_t *acc = start;
 	const std::int32_t *st = step;
 	const int s19 = 19, s11 = 11, s18 = 18, s5 = 5;
@@ -508,6 +535,8 @@ GEA3D_INLINE void shadePie(Pixel *dst, int count8, std::int32_t r, std::int32_t 
 		"ee.vld.128.ip q0, %[acc], 16\n"
 		"ee.vld.128.ip q1, %[acc], 16\n"
 		"ee.vld.128.ip q2, %[acc], 0\n"
+		"ee.vldbc.32.ip q5, %[st], 4\n"
+		"ee.vldbc.32.ip q6, %[st], 4\n"
 		"loopnez %[n], 1f\n"
 		// pixels 0..3 -> q3
 		"wsr.sar %[s19]\n"
@@ -521,12 +550,10 @@ GEA3D_INLINE void shadePie(Pixel *dst, int count8, std::int32_t r, std::int32_t 
 		"wsr.sar %[s5]\n"
 		"ee.vsl.32 q7, q7\n"
 		"ee.orq q3, q3, q7\n"
-		"ee.vld.128.ip q6, %[st], 16\n"
-		"ee.vadds.s32 q0, q0, q6\n"
-		"ee.vld.128.ip q6, %[st], 16\n"
+		"ee.vadds.s32 q0, q0, q5\n"
 		"ee.vadds.s32 q1, q1, q6\n"
-		"ee.vld.128.ip q6, %[st], -32\n"
-		"ee.vadds.s32 q2, q2, q6\n"
+		"ee.vldbc.32 q7, %[st]\n"
+		"ee.vadds.s32 q2, q2, q7\n"
 		// pixels 4..7 -> q4
 		"wsr.sar %[s19]\n"
 		"ee.vsr.32 q4, q0\n"
@@ -539,25 +566,39 @@ GEA3D_INLINE void shadePie(Pixel *dst, int count8, std::int32_t r, std::int32_t 
 		"wsr.sar %[s5]\n"
 		"ee.vsl.32 q7, q7\n"
 		"ee.orq q4, q4, q7\n"
-		"ee.vld.128.ip q6, %[st], 16\n"
-		"ee.vadds.s32 q0, q0, q6\n"
-		"ee.vld.128.ip q6, %[st], 16\n"
+		"ee.vadds.s32 q0, q0, q5\n"
 		"ee.vadds.s32 q1, q1, q6\n"
-		"ee.vld.128.ip q6, %[st], -32\n"
-		"ee.vadds.s32 q2, q2, q6\n"
+		"ee.vldbc.32 q7, %[st]\n"
+		"ee.vadds.s32 q2, q2, q7\n"
 		// Low halves of both groups, in pixel order, into q3 (q4 = zeros).
 		"ee.vunzip.16 q3, q4\n"
 #if GEA_EMBEDDED_PIXEL_PANEL_ENDIAN
 		// Panel byte order: split low/high bytes, re-interleave swapped.
 		"ee.vunzip.8 q3, q4\n"
 		"ee.vzip.8 q4, q3\n"
-		"ee.vst.128.ip q4, %[dst], 16\n"
-#else
-		"ee.vst.128.ip q3, %[dst], 16\n"
+		"ee.orq q3, q4, q4\n"
 #endif
+		".if %[mask]\n"
+		"bne %[dst], %[first], 2f\n"
+		"ee.vld.128.ip q4, %[dst], 0\n"
+		"ee.vld.128.ip q7, %[left], 0\n"
+		"ee.xorq q4, q4, q3\n"
+		"ee.andq q4, q4, q7\n"
+		"ee.xorq q3, q3, q4\n"
+		"2: bne %[dst], %[last], 3f\n"
+		"ee.vld.128.ip q4, %[dst], 0\n"
+		"ee.vld.128.ip q7, %[right], 0\n"
+		"ee.xorq q3, q3, q4\n"
+		"ee.andq q3, q3, q7\n"
+		"ee.xorq q3, q3, q4\n"
+		"3:\n"
+		".endif\n"
+		"ee.vst.128.ip q3, %[dst], 16\n"
 		"1:\n"
-		: [dst] "+r"(dst), [acc] "+r"(acc), [st] "+r"(st)
-		: [n] "r"(count8), [s19] "r"(s19), [s11] "r"(s11), [s18] "r"(s18), [s5] "r"(s5)
+		: [dst] "+&r"(dst), [acc] "+&r"(acc), [st] "+&r"(st)
+		: [n] "r"(count8), [s19] "r"(s19), [s11] "r"(s11), [s18] "r"(s18), [s5] "r"(s5),
+		  [mask] "i"(int(Mask)), [first] "r"(Mask ? dst : nullptr), [last] "r"(Mask ? dst + 8 * (count8 - 1) : nullptr),
+		  [left] "r"(Mask ? prefixMask[lead] : nullptr), [right] "r"(Mask ? prefixMask[end] : nullptr)
 		: "memory");
 }
 
@@ -616,7 +657,13 @@ GEA3D_INLINE void addPie(Pixel *dst, const Pixel *src, int count8)
 // A Gouraud span whose channels stay in 0..0xFFFFFF (16.16). Spans that
 // change colour rarely are filled as flat runs between the changes; the
 // pixels are exactly those of the per-pixel walk.
-GEA3D_INLINE void shadePixels(Pixel *dst, int count, std::int32_t r, std::int32_t g, std::int32_t b, std::int32_t dr, std::int32_t dg, std::int32_t db)
+#if GEA3D_PIE_SHADE
+// Keep one copy of the vector kernel across the two triangle halves.
+inline __attribute__((noinline))
+#else
+GEA3D_INLINE
+#endif
+void shadePixels(Pixel *dst, int count, std::int32_t r, std::int32_t g, std::int32_t b, std::int32_t dr, std::int32_t dg, std::int32_t db, [[maybe_unused]] bool wholeRow = false)
 {
 	const int last = count - 1;
 	const int changes = levelChanges(r, r + dr * last, kShiftR) + levelChanges(g, g + dg * last, kShiftG) + levelChanges(b, b + db * last, kShiftB);
@@ -627,6 +674,15 @@ GEA3D_INLINE void shadePixels(Pixel *dst, int count, std::int32_t r, std::int32_
 		return;
 	}
 #if GEA3D_PIE_SHADE
+	// A full, aligned painter row owns both boundary groups. Start the
+	// ramp at the preceding group and mask out the extrapolated lanes.
+	if (wholeRow && count >= 4) {
+		const int lead = (reinterpret_cast<std::uintptr_t>(dst) & 15u) >> 1;
+		const int total = lead + count;
+		shadePie<true>(dst - lead, (total + 7) >> 3, r - lead * dr, g - lead * dg, b - lead * db,
+		               dr, dg, db, lead, ((total - 1) & 7) + 1);
+		return;
+	}
 	// Short rows (Neon's are ~19 px) spent most of their time in the scalar
 	// head and tail around one vector group, ~400 cycles a row. Shade whole
 	// groups into an aligned scratch row and copy the span out: lanes past the
@@ -735,6 +791,15 @@ inline void prepareTriangle(Prim &p, PrimDepth &depth)
 	p.flags |= kPrepared;
 }
 
+// A new serial invalidates lazy setup on both painters even if a frame
+// slot is reused. No geometry reads or allocation on the scene-build core.
+inline void prepareStrips(Frame &frame, int rows)
+{
+	static std::atomic<std::uint32_t> next{0};
+	frame.stripRows = rows;
+	frame.stripSerial = rows > 0 && rows < frame.height && !frame.depthBuffer ? ++next : 0;
+}
+
 class Rasterizer {
 public:
 	Rasterizer(const Frame &frame, Scratch &scratch, Pixel *base, int stride, int x0, int y0, int x1, int y1, Occlusion occlusion = Occlusion::kCoverage)
@@ -771,11 +836,17 @@ public:
 	// farthest-first is the exact reverse of the nearest-first order; a
 	// depth-tested frame keeps nearest-first so equal depths resolve as in
 	// coverage mode.
-	void runPainter(const BandList &band)
+	void runPainter(const BandList &band, bool backgroundReady = false)
 	{
 		if (width_ <= 0 || height_ <= 0) return;
 
-		fillBackground();
+		int opaque = band.opaque - 1;
+		if (!backgroundReady) {
+			if (frame_.stripCoverage && !useDepth_ && band.count == band.opaque && band.count >= 2 &&
+		    height_ <= kCoverageRows && width_ >= 64)
+				opaque = coverBackdrop(band);
+			else fillBackground();
+		}
 		if (frame_.depthBuffer) {
 			for (int k = 0; k < band.opaque; k++) draw(frame_.prims[band.items[k]], false);
 			for (int k = band.opaque; k < band.count; k++) draw(frame_.prims[band.items[k]], true);
@@ -785,7 +856,6 @@ public:
 		// Back to front: the opaque run reversed, merged with the blended run
 		// (already farthest-first) by layer, then depth; opaque wins ties.
 		const std::int32_t *layers = frame_.layers.data();
-		int opaque = band.opaque - 1;
 		int blended = band.opaque;
 		while (opaque >= 0 || blended < band.count) {
 			bool takeBlended = opaque < 0;
@@ -911,7 +981,7 @@ private:
 	void draw(const Prim &prim, bool blendPass)
 	{
 		if (prim.type != kLine) {
-#if !GEA3D_PIE_SHADE && !(GEA_PIXEL_FORMAT_IS_8888 || GEA_PIXEL_FORMAT_IS_GRAY)
+#if !(GEA_PIXEL_FORMAT_IS_8888 || GEA_PIXEL_FORMAT_IS_GRAY)
 			if (painter_ && !blendPass && !useDepth_ && (prim.flags & (kSmooth | kPrepared)) == (kSmooth | kPrepared) && paintPreparedSmooth(prim)) return;
 #endif
 			drawTriangle(prim, blendPass);
@@ -924,7 +994,7 @@ private:
 		drawLine(prim, blendPass);
 	}
 
-#if !GEA3D_PIE_SHADE && !(GEA_PIXEL_FORMAT_IS_8888 || GEA_PIXEL_FORMAT_IS_GRAY)
+#if !(GEA_PIXEL_FORMAT_IS_8888 || GEA_PIXEL_FORMAT_IS_GRAY)
 	// drawTriangle for the painter's common case, an opaque smooth triangle
 	// the build prepared (corners sorted, edges set up), with its setup in
 	// locals. Through drawTriangle the same draw zeroed a SpanState and
@@ -947,22 +1017,42 @@ private:
 		const std::int64_t cross = static_cast<std::int64_t>(X1 - X0) * (Y2 - Y0) - static_cast<std::int64_t>(Y1 - Y0) * (X2 - X0);
 		if (cross == 0) return true;
 
-		// The planes as spanState sets them up.
-		const float sx[3] = {X0 * (1.0f / 16.0f), X1 * (1.0f / 16.0f), X2 * (1.0f / 16.0f)};
-		const float sy[3] = {Y0 * (1.0f / 16.0f), Y1 * (1.0f / 16.0f), Y2 * (1.0f / 16.0f)};
-		const float area = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0]);
-		if (area == 0.0f) return false;
-		const float invArea = detail::reciprocal(area);
-		detail::Plane pr, pg, pb;
-		pr.init(sx, sy, invArea, prim.r[0], prim.r[1], prim.r[2]);
-		pg.init(sx, sy, invArea, prim.g[0], prim.g[1], prim.g[2]);
-		pb.init(sx, sy, invArea, prim.b[0], prim.b[1], prim.b[2]);
-		const std::int32_t dr = static_cast<std::int32_t>(pr.dx * detail::kColorScale);
-		const std::int32_t dg = static_cast<std::int32_t>(pg.dx * detail::kColorScale);
-		const std::int32_t db = static_cast<std::int32_t>(pb.dx * detail::kColorScale);
+		// A side-table write and reload cost more than an inline setup
+		// for short triangles. Cache only those crossing at least three
+		// strips within the viewport.
+		int *index = nullptr;
+		if (frame_.stripSerial && detail::minInt(yEnd, frame_.height) - detail::maxInt(yStart, 0) > 2 * frame_.stripRows) {
+			if (scratch_.stripSerial != frame_.stripSerial) {
+				scratch_.setupIndex.assign(frame_.count, -1);
+				scratch_.setups.clear();
+				scratch_.stripSerial = frame_.stripSerial;
+			}
+			index = &scratch_.setupIndex[&prim - frame_.prims];
+		}
+		TriangleSetup t;
+		if (index && *index >= 0) {
+			t = scratch_.setups[*index];
+		} else {
+			const float sx[3] = {X0 / 16.f, X1 / 16.f, X2 / 16.f};
+			const float sy[3] = {Y0 / 16.f, Y1 / 16.f, Y2 / 16.f};
+			const float area = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0]);
+			if (area == 0.0f) return false;
+			const float inv = detail::reciprocal(area);
+			t.r.init(sx, sy, inv, prim.r[0], prim.r[1], prim.r[2]);
+			t.g.init(sx, sy, inv, prim.g[0], prim.g[1], prim.g[2]);
+			t.b.init(sx, sy, inv, prim.b[0], prim.b[1], prim.b[2]);
+			t.dr = static_cast<std::int32_t>(t.r.dx * detail::kColorScale);
+			t.dg = static_cast<std::int32_t>(t.g.dx * detail::kColorScale);
+			t.db = static_cast<std::int32_t>(t.b.dx * detail::kColorScale);
+			if (index) {
+				*index = static_cast<int>(scratch_.setups.size());
+				scratch_.setups.push_back(t);
+			}
+		}
+		const auto dr = t.dr, dg = t.dg, db = t.db;
 		const std::int64_t steepest = detail::maxInt(detail::maxInt(absStep(dr), absStep(dg)), absStep(db));
 		if (steepest * width_ >= 0x7F000000) return false;
-		const SmoothRows s{dr, dg, db, pr, pg, pb, base_, stride_};
+		const SmoothRows s{dr, dg, db, t.r, t.g, t.b, base_, stride_};
 
 		const bool longLeft = cross > 0;
 		detail::Edge longEdge;
@@ -1005,7 +1095,7 @@ private:
 
 		// Painter's order without blending or depth: spans go straight to the band.
 		if (painter_ && !span.blend && !useDepth_) {
-#if !GEA3D_PIE_SHADE && !(GEA_PIXEL_FORMAT_IS_8888 || GEA_PIXEL_FORMAT_IS_GRAY)
+#if !(GEA_PIXEL_FORMAT_IS_8888 || GEA_PIXEL_FORMAT_IS_GRAY)
 			if (span.smooth && span.shortSteps) {
 				paintSmoothRows(walk, span);
 				return;
@@ -1081,9 +1171,8 @@ private:
 		b = t;
 	}
 
-#if !GEA3D_PIE_SHADE && !(GEA_PIXEL_FORMAT_IS_8888 || GEA_PIXEL_FORMAT_IS_GRAY)
-	// A painter's Gouraud triangle on an RGB565 target without vector shading
-	// (the ESP32-P4): each row's start colour from the planes, as shadeRow
+#if !(GEA_PIXEL_FORMAT_IS_8888 || GEA_PIXEL_FORMAT_IS_GRAY)
+	// A painter's Gouraud triangle on an RGB565 target: each row's start colour from the planes, as shadeRow
 	// takes it, then one packed pixel per step, so the pixels are shadeRow's.
 	// shadeRow's general span path (range checks, run detection, a call per
 	// row) ran ~240 instructions a row; the CoreP4X's 3D shapes average 7-15 px
@@ -1095,7 +1184,7 @@ private:
 		int stride;
 	};
 
-	static GEA3D_INLINE void paintSmoothRow(const SmoothRows &s, int row, int xa, int xb)
+	GEA3D_INLINE void paintSmoothRow(const SmoothRows &s, int row, int xa, int xb)
 	{
 		const float px = static_cast<float>(xa) + 0.5f;
 		const float py = static_cast<float>(row) + 0.5f;
@@ -1116,12 +1205,16 @@ private:
 			}
 			return;
 		}
+#if GEA3D_PIE_SHADE
+		detail::shadePixels(dst, count, r, g, b, dr, dg, db, alignedRows_ && x0_ == 0 && width_ == stride_);
+#else
 		for (int i = 0; i < count; i++) {
 			dst[i] = detail::packRgb(r, g, b);
 			r += dr;
 			g += dg;
 			b += db;
 		}
+#endif
 	}
 
 	// One section of rows between two edges, the row body inlined: written
@@ -1175,7 +1268,6 @@ private:
 		span.depthTest = useDepth_ && (blendPass || frame_.depthBuffer);
 		span.depthWrite = useDepth_ && !blendPass;
 		if (!span.smooth && !useDepth_) return span;
-
 		const float sx[3] = {prim.x[i0] * (1.0f / 16.0f), prim.x[i1] * (1.0f / 16.0f), prim.x[i2] * (1.0f / 16.0f)};
 		const float sy[3] = {prim.y[i0] * (1.0f / 16.0f), prim.y[i1] * (1.0f / 16.0f), prim.y[i2] * (1.0f / 16.0f)};
 		const float area = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0]);
@@ -1357,7 +1449,7 @@ private:
 			return;
 		}
 
-		detail::shadePixels(base_ + static_cast<std::ptrdiff_t>(row) * stride_ + x, count, r, g, b, span.dr, span.dg, span.db);
+		detail::shadePixels(base_ + static_cast<std::ptrdiff_t>(row) * stride_ + x, count, r, g, b, span.dr, span.dg, span.db, alignedRows_ && x0_ == 0 && width_ == stride_);
 	}
 
 	void fillRun(const SpanState &span, int row, int x, int count)
@@ -1582,13 +1674,20 @@ private:
 	{
 		Pixel *const base = base_;
 		const int stride = stride_;
-		if ((prim.flags & kSmooth) != 0) {
-			walkLine(prim, [base, stride](int x, int y, Pixel color, float) { base[static_cast<std::ptrdiff_t>(y) * stride + x] = color; });
-			return;
-		}
-
 		LineSpan w;
 		if (!lineSpan(prim, w)) return;
+		if ((prim.flags & kSmooth) != 0) {
+			// A shallow slope yields runs long enough to amortize vector
+			// setup. Short or steep lines keep the single-pixel walk.
+			if (w.xMajor && w.last - w.first >= 7 && w.minorStep >= -8192 && w.minorStep <= 8192) {
+				shadeLineRuns(prim, w);
+			} else {
+				walkLineSpan(prim, w, [base, stride](int x, int y, Pixel color, float) {
+					base[static_cast<std::ptrdiff_t>(y) * stride + x] = color;
+				});
+			}
+			return;
+		}
 
 		const Pixel color = prim.color;
 		if (!w.xMajor) {
@@ -1607,9 +1706,7 @@ private:
 		int m = w.first;
 		while (m <= w.last) {
 			const int n = w.minor >> 16;
-			int run = w.last - m + 1;
-			if (w.minorStep > 0) run = detail::minInt(run, static_cast<int>((static_cast<std::uint32_t>(((n + 1) << 16) - w.minor) + static_cast<std::uint32_t>(w.minorStep) - 1) / static_cast<std::uint32_t>(w.minorStep)));
-			if (w.minorStep < 0) run = detail::minInt(run, static_cast<int>(static_cast<std::uint32_t>(w.minor - (n << 16)) / static_cast<std::uint32_t>(-w.minorStep)) + 1);
+			const int run = lineRun(w, m);
 			const int n0 = detail::maxInt(n + w.lo, w.minorLo);
 			const int n1 = detail::minInt(n + w.hi, w.minorHi);
 			for (int k = n0; k <= n1; k++) detail::fillPixels(base + static_cast<std::ptrdiff_t>(k) * stride + m, run, color);
@@ -1631,6 +1728,51 @@ private:
 		std::int32_t minor, minorStep;
 		float t, inv;          // along the line at `first`, and per pixel
 	};
+
+	// Number of consecutive columns with the same rounded minor
+	// coordinate. Descending lines include the exact lower boundary.
+	static GEA3D_INLINE int lineRun(const LineSpan &w, int m)
+	{
+		const int remaining = w.last - m + 1;
+		const int fraction = w.minor & 65535;
+		if (w.minorStep > 0) return detail::minInt(remaining, 1 + (65535 - fraction) / w.minorStep);
+		if (w.minorStep < 0) return detail::minInt(remaining, 1 + fraction / -w.minorStep);
+		return remaining;
+	}
+
+	void shadeLineRuns(const Prim &prim, LineSpan w)
+	{
+		const int to = 1 - w.from;
+		const float start = detail::clampFloat(w.t, 0.0f, 1.0f);
+		std::int32_t r, g, b, dr, dg, db;
+		lineChannel(prim.r[w.from], prim.r[to], start, w.inv, &r, &dr);
+		lineChannel(prim.g[w.from], prim.g[to], start, w.inv, &g, &dg);
+		lineChannel(prim.b[w.from], prim.b[to], start, w.inv, &b, &db);
+		for (int m = w.first; m <= w.last;) {
+			const int run = lineRun(w, m);
+			const int n = w.minor >> 16;
+			const int first = detail::maxInt(n + w.lo, w.minorLo);
+			const int last = detail::minInt(n + w.hi, w.minorHi);
+			if (first <= last) {
+				Pixel *dst = base_ + static_cast<std::ptrdiff_t>(first) * stride_ + m;
+				if (inRange(r, dr, run - 1) && inRange(g, dg, run - 1) && inRange(b, db, run - 1)) {
+					detail::shadePixels(dst, run, r, g, b, dr, dg, db, alignedRows_ && !x0_ && width_ == stride_);
+				} else {
+					// Endpoint rounding may advance just beyond a channel limit.
+					for (int i = 0; i < run; ++i)
+						dst[i] = detail::packRgb(clampColor(r + i * dr), clampColor(g + i * dg), clampColor(b + i * db));
+				}
+				for (int row = first + 1; row <= last; ++row)
+					std::memcpy(dst + static_cast<std::ptrdiff_t>(row - first) * stride_, dst, run * sizeof(Pixel));
+			}
+			// Include clipped runs in the original 16.16 walk.
+			w.minor += w.minorStep * run;
+			r += dr * run;
+			g += dg * run;
+			b += db * run;
+			m += run;
+		}
+	}
 
 	GEA3D_INLINE bool lineSpan(const Prim &prim, LineSpan &w) const
 	{
@@ -1690,6 +1832,12 @@ private:
 		LineSpan w;
 		if (!lineSpan(prim, w)) return;
 
+		walkLineSpan(prim, w, visit);
+	}
+
+	template <typename Visit>
+	GEA3D_INLINE void walkLineSpan(const Prim &prim, LineSpan w, Visit visit)
+	{
 		const int to = 1 - w.from;
 		const bool smooth = (prim.flags & kSmooth) != 0;
 		std::int32_t r = 0, g = 0, b = 0, dr = 0, dg = 0, db = 0;
@@ -1758,7 +1906,46 @@ private:
 		markCovered(bits, summary_ + static_cast<std::size_t>(local) * static_cast<std::size_t>(summaryWords_), local, col, col + 1);
 	}
 
-	void fillBackground()
+	// Track one proven opaque interval per row. A disjoint span may
+	// replace a shorter interval but never bridges a hole. Inspect only
+	// the broad back layers: a full bit mask per fragment is too costly
+	// for SRAM strips. The painter still shades from the original x.
+	static constexpr int kCoverageRows = 32;
+	struct Interval { int left, right; };
+	int coverBackdrop(const BandList &band)
+	{
+		Interval covered[kCoverageRows]{};
+		int full = 0;
+		const int stop = detail::maxInt(0, band.count - 6);
+		for (int k = stop; k < band.count; ++k) {
+			const auto &p = frame_.prims[band.items[k]];
+			if (p.type != kTriangle || !(p.flags & kPrepared)) continue;
+			const auto *x = p.x, *y = p.y;
+			const int lo = detail::minInt(x[0], detail::minInt(x[1], x[2]));
+			const int hi = detail::maxInt(x[0], detail::maxInt(x[1], x[2]));
+			if (hi - lo < width_ * 8) continue;
+			const int first = detail::maxInt(y0_, (y[0] + 7) >> 4);
+			const int last = detail::minInt(y1_, ((y[2] + 7) >> 4) - 1);
+			if (first > last) continue;
+			const std::int64_t cross = std::int64_t(x[1] - x[0]) * (y[2] - y[0]) - std::int64_t(y[1] - y[0]) * (x[2] - x[0]);
+			if (!cross) continue;
+			const Walk w{x[0], y[0], x[1], y[1], x[2], y[2], first, last, (y[1] + 7) >> 4, cross > 0, &p};
+			walkRows(w, [&](int row, int a, int b) {
+				auto &r = covered[row - y0_];
+				if (r.right - r.left == width_) return;
+				if (r.left < r.right && a <= r.right && b >= r.left) {
+					r.left = detail::minInt(r.left, a);
+					r.right = detail::maxInt(r.right, b);
+				} else if (b - a > r.right - r.left) r = {a, b};
+				if (r.right - r.left == width_) ++full;
+			});
+			if (full == height_) return k;
+		}
+		fillBackground(covered);
+		return band.count - 1;
+	}
+
+	void fillBackground(const Interval *covered = nullptr)
 	{
 		const Background &bg = frame_.background;
 		if (bg.mode == kBackgroundNone) return;
@@ -1774,12 +1961,18 @@ private:
 			return;
 		}
 		for (int row = y0_; row <= y1_; row++) {
+			const Interval *r = covered ? covered + (row - y0_) : nullptr;
+			if (r && r->right - r->left == width_) continue;
 			Pixel color = flat;
 			if (bg.mode == kBackgroundGradient) {
 				const float t = detail::clampFloat(static_cast<float>(row) * span, 0.0f, 1.0f);
 				color = detail::packColor(lerp(bg.top[0], bg.bottom[0], t), lerp(bg.top[1], bg.bottom[1], t), lerp(bg.top[2], bg.bottom[2], t));
 			}
-			fillUncovered(row, color);
+			if (r && r->left < r->right) {
+				auto *line = base_ + static_cast<std::ptrdiff_t>(row) * stride_;
+				if (r->left > x0_) detail::fillPixels(line + x0_, r->left - x0_, color);
+				if (r->right <= x1_) detail::fillPixels(line + r->right, x1_ + 1 - r->right, color);
+			} else fillUncovered(row, color);
 		}
 	}
 
