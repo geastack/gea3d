@@ -12,7 +12,8 @@
     "./native/*": "./src/native/*"
   },
   "scripts": {
-    "check": "tsc --noEmit"
+    "check": "tsc --noEmit",
+    "ci:test": "npm run check && sh scripts/test-native.sh"
   },
   "dependencies": {
     "@geastack/core": "^0.1.96"
